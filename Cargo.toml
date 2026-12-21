@@ -146,6 +146,100 @@ opt-level = 3
 inherits = "release"
 panic = "abort"
 
+# Strictly cold CLI, recording, control, config, serde/toml, and handshake crates use
+# `opt-level = "z"` for flash/I-cache footprint; all hot pixel/SIMD/ISP/codec/3A crates remain at
+# `opt-level = 3` and ring/wire/scheduling crates remain at `opt-level = "s"`.
+[profile.service.package.styx-record]
+opt-level = "z"
+[profile.service.package.styx-control-proto]
+opt-level = "z"
+[profile.service.package.styx-control-client]
+opt-level = "z"
+[profile.service.package.styx-controls]
+opt-level = "z"
+[profile.service.package.styx-controller]
+opt-level = "z"
+[profile.service.package.styx-settings]
+opt-level = "z"
+[profile.service.package.styx-tuning]
+opt-level = "z"
+[profile.service.package.styx-select]
+opt-level = "z"
+[profile.service.package.styx-native-controls]
+opt-level = "z"
+[profile.service.package.styx-libcamera]
+opt-level = "z"
+[profile.service.package.styx-v4l2]
+opt-level = "z"
+[profile.service.package.styx-orion]
+opt-level = "z"
+[profile.service.package.lemnos-client]
+opt-level = "z"
+[profile.service.package.lemnos-v4l2]
+opt-level = "z"
+[profile.service.package.serde]
+opt-level = "z"
+[profile.service.package.serde_core]
+opt-level = "z"
+[profile.service.package.serde_json]
+opt-level = "z"
+[profile.service.package.toml]
+opt-level = "z"
+[profile.service.package.lz4_flex]
+opt-level = "z"
+[profile.service.package.zmij]
+opt-level = "z"
+[profile.service.package.sha2]
+opt-level = "z"
+[profile.service.package.hmac]
+opt-level = "z"
+[profile.service.package.digest]
+opt-level = "z"
+[profile.service.package.cobs]
+opt-level = "z"
+[profile.service.package.postcard]
+opt-level = "z"
+[profile.service.package.twox-hash]
+opt-level = "z"
+[profile.service.package.curve25519-dalek]
+opt-level = "z"
+[profile.service.package.ed25519-dalek]
+opt-level = "z"
+[profile.service.package.x25519-dalek]
+opt-level = "z"
+[profile.service.package.orion]
+opt-level = "z"
+[profile.service.package.orion-actions]
+opt-level = "z"
+[profile.service.package.orion-backfill]
+opt-level = "z"
+[profile.service.package.orion-check]
+opt-level = "z"
+[profile.service.package.orion-connect]
+opt-level = "z"
+[profile.service.package.orion-identity]
+opt-level = "z"
+[profile.service.package.orion-msg-actions]
+opt-level = "z"
+[profile.service.package.orion-msg-peers]
+opt-level = "z"
+[profile.service.package.orion-msg-records]
+opt-level = "z"
+[profile.service.package.orion-msg-session]
+opt-level = "z"
+[profile.service.package.orion-msg-topics]
+opt-level = "z"
+[profile.service.package.orion-net-handshake]
+opt-level = "z"
+[profile.service.package.orion-provider]
+opt-level = "z"
+[profile.service.package.orion-records]
+opt-level = "z"
+[profile.service.package.orion-supervise]
+opt-level = "z"
+[profile.service.package.orion-topics]
+opt-level = "z"
+
 # Fast release profile for non-size perf benchmarks without fat LTO.
 [profile.fast-release]
 inherits = "release"
