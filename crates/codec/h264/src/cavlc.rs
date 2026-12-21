@@ -50,7 +50,7 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
     n
 }
 
-/// Zigzag scan indices indexed by `clz(u32::from(mask) << 16)` (0 = bit 15, 15 = bit 0).
+/// Zigzag scan indices indexed by reversed-zigzag bit position `0..16` (0 = zz 15, 15 = zz 0).
 const ZIGZAG_REV: [u8; 16] = {
     let mut t = [0u8; 16];
     let mut i = 0;
@@ -62,9 +62,9 @@ const ZIGZAG_REV: [u8; 16] = {
 };
 
 /// Writes one 4x4 residual block directly from raster order (`coeffs[ZIGZAG[from..16]]`) into
-/// a pre-reserved `RawBits` cursor, iterating only over the nonzero bits in `mask` (bit `k` set
-/// iff `coeffs[ZIGZAG[k]] != 0`, with bits below `from` already cleared) and using precomputed
-/// `total = mask.count_ones() as usize`.
+/// a pre-reserved `RawBits` cursor, iterating only over the nonzero bits in `mask` (reversed
+/// zigzag order: bit `p` set iff `coeffs[ZIGZAG[15 - p]] != 0`, with bits for indices below
+/// `from` already cleared) and using precomputed `total = mask.count_ones() as usize`.
 #[inline]
 pub(super) fn block_zigzag_raw(
     raw: &mut RawBits<'_>,
@@ -75,21 +75,20 @@ pub(super) fn block_zigzag_raw(
     nc: i32,
 ) -> u8 {
     debug_assert_eq!(total, mask.count_ones() as usize);
+    let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
     if total == 0 {
-        let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
         let (code, len) = COEFF_TOKEN[class][0][0];
         raw.put(u32::from(code), u32::from(len));
         return 0;
     }
 
     let max = 16 - from;
-    let mut rem = u32::from(mask) << 16;
-    let first_clz = rem.leading_zeros();
-    let total_zeros = (16 - from as u32 - first_clz) - total as u32;
+    let mut rem = u32::from(mask);
+    let first_tz = rem.trailing_zeros();
+    let total_zeros = (max as u32 - first_tz) - total as u32;
 
     if total == 1 {
-        let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
-        let v = coeffs[usize::from(ZIGZAG_REV[(first_clz & 15) as usize])];
+        let v = coeffs[usize::from(ZIGZAG_REV[(first_tz & 15) as usize])];
         if v.unsigned_abs() == 1 {
             let (code, len) = COEFF_TOKEN[class][1][1];
             raw.put((u32::from(code) << 1) | u32::from(v < 0), u32::from(len) + 1);
@@ -114,25 +113,57 @@ pub(super) fn block_zigzag_raw(
         return 1;
     }
 
+    // Extract nonzero levels and runs LSB->MSB (which is high->low zigzag order), tracking
+    // trailing ones and signs in registers while levels are hot.
     let mut level = [MaybeUninit::<i32>::uninit(); 16];
     let mut run = [MaybeUninit::<u8>::uninit(); 16];
-    // Single pass MSB->LSB using `clz` directly (avoids `31 - clz` conversions).
-    rem ^= 0x8000_0000 >> first_clz;
-    let mut prev_clz = first_clz;
-    level[0].write(coeffs[usize::from(ZIGZAG_REV[(first_clz & 15) as usize])]);
+    let v0 = coeffs[usize::from(ZIGZAG_REV[(first_tz & 15) as usize])];
+    level[0].write(v0);
+    let mut t1s = 0usize;
+    let mut signs = 0u32;
+    let mut t1_open = true;
+    if v0.unsigned_abs() == 1 {
+        signs = u32::from(v0 < 0);
+        t1s = 1;
+    } else {
+        t1_open = false;
+    }
+    rem &= rem - 1;
+    let mut prev_tz = first_tz;
     let mut k = 1usize;
     while rem != 0 {
-        let clz = rem.leading_zeros();
-        rem ^= 0x8000_0000 >> clz;
-        run[k - 1].write((clz - prev_clz - 1) as u8);
-        prev_clz = clz;
-        level[k].write(coeffs[usize::from(ZIGZAG_REV[(clz & 15) as usize])]);
+        let tz = rem.trailing_zeros();
+        rem &= rem - 1;
+        run[k - 1].write((tz - prev_tz - 1) as u8);
+        prev_tz = tz;
+        let v = coeffs[usize::from(ZIGZAG_REV[(tz & 15) as usize])];
+        level[k].write(v);
+        if t1_open && k < 3 {
+            if v.unsigned_abs() == 1 {
+                signs = (signs << 1) | u32::from(v < 0);
+                t1s += 1;
+            } else {
+                t1_open = false;
+            }
+        }
         k += 1;
     }
     debug_assert_eq!(k, total);
 
-    // SAFETY: `level[..total]` and `run[..total - 1]` were all initialized above.
-    unsafe { emit_block_raw(raw, &level, &run, total, total_zeros, max, nc) }
+    // SAFETY: `level[t1s..total]` and `run[..total - 1]` were all initialized above.
+    unsafe {
+        emit_block_body_raw(
+            raw,
+            &level,
+            &run,
+            total,
+            t1s,
+            signs,
+            total_zeros,
+            max,
+            class,
+        )
+    }
 }
 
 /// Emits an extracted nonzero block into `raw`.
@@ -168,6 +199,41 @@ unsafe fn emit_block_raw(
         signs = (signs << 1) | u32::from(v < 0);
         t1s += 1;
     }
+    // SAFETY: caller guarantees `level[t1s..total]` and `run[..total - 1]` are initialized.
+    unsafe {
+        emit_block_body_raw(
+            raw,
+            level,
+            run,
+            total,
+            t1s,
+            signs,
+            total_zeros,
+            max,
+            class,
+        )
+    }
+}
+
+/// Emits `coeff_token`, trailing-one signs, levels, `total_zeros`, and `run_before` for a
+/// non-empty block whose `t1s` and `signs` have already been computed.
+///
+/// # Safety
+/// `level[t1s..total]` and `run[..total - 1]` must be initialized; `total` must be `1..=16`
+/// and `t1s <= total.min(3)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_block_body_raw(
+    raw: &mut RawBits<'_>,
+    level: &[MaybeUninit<i32>; 16],
+    run: &[MaybeUninit<u8>; 16],
+    total: usize,
+    t1s: usize,
+    signs: u32,
+    total_zeros: u32,
+    max: usize,
+    class: usize,
+) -> u8 {
     let (code, len) = COEFF_TOKEN[class][total][t1s];
     raw.put((u32::from(code) << t1s) | signs, u32::from(len) + t1s as u32);
 

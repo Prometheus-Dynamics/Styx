@@ -232,6 +232,8 @@ pub fn sad_avg16_limit(
 }
 
 /// The scalar early-exit [`sad_avg16_limit`].
+#[cold]
+#[inline(never)]
 pub fn sad_avg16_limit_scalar(
     src: &[u8],
     src_stride: usize,
@@ -258,6 +260,8 @@ pub fn sad_avg16_limit_scalar(
 }
 
 /// The scalar [`sad_avg16`].
+#[cold]
+#[inline(never)]
 pub fn sad_avg16_scalar(
     src: &[u8],
     src_stride: usize,

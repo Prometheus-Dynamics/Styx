@@ -45,9 +45,11 @@ pub(super) struct MbCode {
     pub(super) cbp_chroma: u8,
 }
 
-/// Raster-to-zigzag bit permutation + popcount tables for a 4x4 block's 16-bit nonzero mask.
-/// Each entry packs `(popcount << 16) | zigzag_mask`; since the low/high halves map disjoint
-/// zigzag positions, `sum = lo + hi` yields `zm = sum as u16` and `nz = (sum >> 16) as u8`.
+/// Raster-to-reversed-zigzag bit permutation + popcount tables for a 4x4 block's 16-bit nonzero
+/// mask. Bit `p` of the returned mask corresponds to zigzag position `15 - p` (so bit 0 is the
+/// highest frequency and `trailing_zeros()` walks MSB->LSB in zigzag order with `rem &= rem - 1`).
+/// Each entry packs `(popcount << 16) | rev_zigzag_mask`; since the low/high halves map disjoint
+/// positions, `sum = lo + hi` yields `zm = sum as u16` and `nz = (sum >> 16) as u8`.
 const RASTER_TO_ZZ_LO: [u32; 256] = raster_to_zz_half(0);
 const RASTER_TO_ZZ_HI: [u32; 256] = raster_to_zz_half(8);
 
@@ -55,7 +57,7 @@ const fn raster_to_zz_half(offset: usize) -> [u32; 256] {
     let mut pos = [0u32; 16];
     let mut zz = 0;
     while zz < 16 {
-        pos[ZIGZAG[zz] as usize] = zz as u32;
+        pos[ZIGZAG[zz] as usize] = (15 - zz) as u32;
         zz += 1;
     }
     let mut tbl = [0u32; 256];

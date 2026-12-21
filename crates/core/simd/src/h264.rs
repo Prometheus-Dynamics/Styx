@@ -105,6 +105,8 @@ pub fn sad16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
 }
 
 /// The scalar SAD.
+#[cold]
+#[inline(never)]
 pub fn sad16_scalar(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
     let mut s = 0;
     for r in 0..16 {
@@ -138,6 +140,8 @@ pub fn sad16_limit(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: 
 }
 
 /// The scalar early-exit SAD.
+#[cold]
+#[inline(never)]
 pub fn sad16_limit_scalar(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: u32) -> u32 {
     let mut s = 0;
     for r in 0..16 {
