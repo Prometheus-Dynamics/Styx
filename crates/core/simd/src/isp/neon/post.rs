@@ -251,15 +251,15 @@ unsafe fn bt601_to_bt709_y(planes: [&[u8]; 3], dst: &mut [u8], width: usize) -> 
 /// Direct JFIF BT.601-full 2x2 chroma rows -> BT.709-limited NV12 (`interleaved`) or I420.
 #[target_feature(enable = "neon")]
 unsafe fn bt601_to_bt709_uv(
-    cb0: &[u8],
-    cb1: &[u8],
-    cr0: &[u8],
-    cr1: &[u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    cb: [&[u8]; 2],
+    cr: [&[u8]; 2],
+    out: [&mut [u8]; 2],
     pairs: usize,
     interleaved: bool,
 ) -> usize {
+    let [cb0, cb1] = cb;
+    let [cr0, cr1] = cr;
+    let [u, v] = out;
     let mut i = 0;
     // SAFETY: 16 bytes read per chroma row at `2 * i`; 16 (interleaved) or 8 bytes written.
     unsafe {
@@ -314,25 +314,18 @@ unsafe fn bt601_to_bt709_uv(
 
 #[target_feature(enable = "neon")]
 unsafe fn sigma_8(
-    ul: uint16x8_t,
-    uc: uint16x8_t,
-    ur: uint16x8_t,
-    cl: uint16x8_t,
+    neighbors: [uint16x8_t; 8],
     c: uint16x8_t,
-    cr: uint16x8_t,
-    dl: uint16x8_t,
-    dc: uint16x8_t,
-    dr: uint16x8_t,
     t: uint16x8_t,
-    lo_table: uint8x16_t,
-    hi_table: uint8x16_t,
+    tables: (uint8x16_t, uint8x16_t),
     s: i16,
 ) -> uint8x8_t {
+    let (lo_table, hi_table) = tables;
     // SAFETY: register-only NEON instructions; NEON enabled by caller.
     unsafe {
         let mut sum = c;
         let mut cnt = vdupq_n_u16(1);
-        for v in [ul, uc, ur, cl, cr, dl, dc, dr] {
+        for v in neighbors {
             let ok = vcleq_u16(vshlq_n_u16::<2>(vabdq_u16(v, c)), t);
             sum = vaddq_u16(sum, vandq_u16(ok, v));
             cnt = vsubq_u16(cnt, ok);
@@ -390,33 +383,35 @@ unsafe fn sigma(rows: [&[u8]; 3], dst: &mut [u8], table: &[u16; 256], s: i16) ->
             let t_lo = load_thr_8(cur, x + 1, table);
             let t_hi = load_thr_8(cur, x + 9, table);
             let out_lo = sigma_8(
-                vmovl_u8(vget_low_u8(ul16)),
-                vmovl_u8(vget_low_u8(uc16)),
-                vmovl_u8(vget_low_u8(ur16)),
-                vmovl_u8(vget_low_u8(cl16)),
+                [
+                    vmovl_u8(vget_low_u8(ul16)),
+                    vmovl_u8(vget_low_u8(uc16)),
+                    vmovl_u8(vget_low_u8(ur16)),
+                    vmovl_u8(vget_low_u8(cl16)),
+                    vmovl_u8(vget_low_u8(cr16)),
+                    vmovl_u8(vget_low_u8(dl16)),
+                    vmovl_u8(vget_low_u8(dc16)),
+                    vmovl_u8(vget_low_u8(dr16)),
+                ],
                 vmovl_u8(vget_low_u8(cc16)),
-                vmovl_u8(vget_low_u8(cr16)),
-                vmovl_u8(vget_low_u8(dl16)),
-                vmovl_u8(vget_low_u8(dc16)),
-                vmovl_u8(vget_low_u8(dr16)),
                 t_lo,
-                lo_table,
-                hi_table,
+                (lo_table, hi_table),
                 s,
             );
             let out_hi = sigma_8(
-                vmovl_u8(vget_high_u8(ul16)),
-                vmovl_u8(vget_high_u8(uc16)),
-                vmovl_u8(vget_high_u8(ur16)),
-                vmovl_u8(vget_high_u8(cl16)),
+                [
+                    vmovl_u8(vget_high_u8(ul16)),
+                    vmovl_u8(vget_high_u8(uc16)),
+                    vmovl_u8(vget_high_u8(ur16)),
+                    vmovl_u8(vget_high_u8(cl16)),
+                    vmovl_u8(vget_high_u8(cr16)),
+                    vmovl_u8(vget_high_u8(dl16)),
+                    vmovl_u8(vget_high_u8(dc16)),
+                    vmovl_u8(vget_high_u8(dr16)),
+                ],
                 vmovl_u8(vget_high_u8(cc16)),
-                vmovl_u8(vget_high_u8(cr16)),
-                vmovl_u8(vget_high_u8(dl16)),
-                vmovl_u8(vget_high_u8(dc16)),
-                vmovl_u8(vget_high_u8(dr16)),
                 t_hi,
-                lo_table,
-                hi_table,
+                (lo_table, hi_table),
                 s,
             );
             vst1q_u8(dst.as_mut_ptr().add(x), vcombine_u8(out_lo, out_hi));
@@ -425,18 +420,19 @@ unsafe fn sigma(rows: [&[u8]; 3], dst: &mut [u8], table: &[u16; 256], s: i16) ->
         while x + 8 <= width {
             let t = load_thr_8(cur, x + 1, table);
             let out = sigma_8(
-                vmovl_u8(vld1_u8(up.as_ptr().add(x))),
-                vmovl_u8(vld1_u8(up.as_ptr().add(x + 1))),
-                vmovl_u8(vld1_u8(up.as_ptr().add(x + 2))),
-                vmovl_u8(vld1_u8(cur.as_ptr().add(x))),
+                [
+                    vmovl_u8(vld1_u8(up.as_ptr().add(x))),
+                    vmovl_u8(vld1_u8(up.as_ptr().add(x + 1))),
+                    vmovl_u8(vld1_u8(up.as_ptr().add(x + 2))),
+                    vmovl_u8(vld1_u8(cur.as_ptr().add(x))),
+                    vmovl_u8(vld1_u8(cur.as_ptr().add(x + 2))),
+                    vmovl_u8(vld1_u8(dn.as_ptr().add(x))),
+                    vmovl_u8(vld1_u8(dn.as_ptr().add(x + 1))),
+                    vmovl_u8(vld1_u8(dn.as_ptr().add(x + 2))),
+                ],
                 vmovl_u8(vld1_u8(cur.as_ptr().add(x + 1))),
-                vmovl_u8(vld1_u8(cur.as_ptr().add(x + 2))),
-                vmovl_u8(vld1_u8(dn.as_ptr().add(x))),
-                vmovl_u8(vld1_u8(dn.as_ptr().add(x + 1))),
-                vmovl_u8(vld1_u8(dn.as_ptr().add(x + 2))),
                 t,
-                lo_table,
-                hi_table,
+                (lo_table, hi_table),
                 s,
             );
             vst1_u8(dst.as_mut_ptr().add(x), out);
@@ -645,7 +641,7 @@ pub(in crate::isp) fn bt601_to_bt709_uv_row(
     interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
     // SAFETY: NEON is AArch64 baseline; `bt601_to_bt709_uv` bounds-checks `i + 8 <= pairs`.
-    done(unsafe { bt601_to_bt709_uv(cb0, cb1, cr0, cr1, u, v, pairs, interleaved) })
+    done(unsafe { bt601_to_bt709_uv([cb0, cb1], [cr0, cr1], [u, v], pairs, interleaved) })
 }
 
 pub(in crate::isp) fn planes_to_rgb_row(
