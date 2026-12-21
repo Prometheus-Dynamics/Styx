@@ -163,8 +163,8 @@ pub(crate) unsafe fn nonzero_mask_64_avx2(coefs: &[i16; 64]) -> u64 {
     }
 }
 
-const ZZ_MASKS: [[[u8; 16]; 8]; 8] = {
-    let mut masks = [[[0x80u8; 16]; 8]; 8];
+const ZZ_MASKS: [[[u8; 32]; 8]; 8] = {
+    let mut masks = [[[0x80u8; 32]; 8]; 8];
     let mut chunk = 0;
     while chunk < 8 {
         let mut lane = 0;
@@ -172,8 +172,12 @@ const ZZ_MASKS: [[[u8; 16]; 8]; 8] = {
             let nat = crate::jpeg::ZIGZAG[8 * chunk + lane] as usize;
             let row = nat / 8;
             let col = nat % 8;
-            masks[chunk][row][2 * lane] = (2 * col) as u8;
-            masks[chunk][row][2 * lane + 1] = (2 * col + 1) as u8;
+            let lo = (2 * col) as u8;
+            let hi = (2 * col + 1) as u8;
+            masks[chunk][row][2 * lane] = lo;
+            masks[chunk][row][2 * lane + 1] = hi;
+            masks[chunk][row][16 + 2 * lane] = lo;
+            masks[chunk][row][16 + 2 * lane + 1] = hi;
             lane += 1;
         }
         chunk += 1;
@@ -205,10 +209,9 @@ unsafe fn zz_chunk<const CHUNK: usize>(pv: &[__m256i; 8]) -> __m256i {
     let mut row = 0;
     while row < 8 {
         if (used & (1 << row)) != 0 {
-            // SAFETY: `ZZ_MASKS[CHUNK][row]` is a 16-byte static array.
-            let shuf = unsafe {
-                _mm256_broadcastsi128_si256(_mm_loadu_si128(ZZ_MASKS[CHUNK][row].as_ptr().cast()))
-            };
+            // SAFETY: `ZZ_MASKS[CHUNK][row]` is a 32-byte duplicated static array, so AVX2 folds
+            // the load directly into `vpshufb`'s memory operand with no `vbroadcasti128`.
+            let shuf = unsafe { _mm256_loadu_si256(ZZ_MASKS[CHUNK][row].as_ptr().cast()) };
             let part = _mm256_shuffle_epi8(pv[row], shuf);
             acc = if first {
                 first = false;

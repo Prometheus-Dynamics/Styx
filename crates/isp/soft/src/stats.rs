@@ -260,14 +260,32 @@ impl StatsAccum {
         let (h1, rest) = rest.split_at_mut(bins);
         let (h2, h3) = rest.split_at_mut(bins);
         let (four, remainder) = self.bin_row[..quads].as_chunks::<4>();
-        for q in four {
-            h0[q[0] as usize] += 1;
-            h1[q[1] as usize] += 1;
-            h2[q[2] as usize] += 1;
-            h3[q[3] as usize] += 1;
-        }
-        for &b in remainder {
-            h0[b as usize] += 1;
+        if bins.is_power_of_two()
+            && h0.len() == bins
+            && h1.len() == bins
+            && h2.len() == bins
+            && h3.len() == bins
+        {
+            let mask = bins - 1;
+            for q in four {
+                h0[usize::from(q[0]) & mask] += 1;
+                h1[usize::from(q[1]) & mask] += 1;
+                h2[usize::from(q[2]) & mask] += 1;
+                h3[usize::from(q[3]) & mask] += 1;
+            }
+            for &b in remainder {
+                h0[usize::from(b) & mask] += 1;
+            }
+        } else {
+            for q in four {
+                h0[q[0] as usize] += 1;
+                h1[q[1] as usize] += 1;
+                h2[q[2] as usize] += 1;
+                h3[q[3] as usize] += 1;
+            }
+            for &b in remainder {
+                h0[b as usize] += 1;
+            }
         }
         self.samples += quads as u32;
     }
@@ -277,7 +295,9 @@ impl StatsAccum {
         let zy = qy * setup.config.zones_y as usize / setup.quad_rows;
         let zx_count = setup.config.zones_x as usize;
         let quads = rgb[0].len().min(rgb[1].len()).min(rgb[2].len());
-        self.bin_row.resize(quads, 0);
+        if self.bin_row.len() < quads {
+            self.bin_row.resize(quads, 0);
+        }
         let bins = self.bins as u16;
         for zx in 0..zx_count {
             let (c0, c1) = (setup.col_edges[zx], setup.col_edges[zx + 1]);
@@ -310,7 +330,9 @@ impl StatsAccum {
         let zx_count = setup.config.zones_x as usize;
         let sat = setup.saturation;
         let quads = luma.len();
-        self.bin_row.resize(quads, 0);
+        if self.bin_row.len() < quads {
+            self.bin_row.resize(quads, 0);
+        }
         let bins = self.bins as u16;
         for zx in 0..zx_count {
             let (c0, c1) = (setup.col_edges[zx], setup.col_edges[zx + 1]);
