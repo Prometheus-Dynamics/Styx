@@ -484,6 +484,79 @@ impl Link {
         let m = &s.modes;
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         let opt = |v: Option<u64>| v.map_or_else(|| "auto".to_string(), |v| v.to_string());
+        let push = |out: &mut Vec<AaaControlSpec>,
+                    name: &'static str,
+                    unit: &'static str,
+                    range: String,
+                    step: &str,
+                    default: String,
+                    effective: String,
+                    auto: bool,
+                    value: String,
+                    asked: Option<String>| {
+            out.push(AaaControlSpec {
+                name,
+                unit,
+                range,
+                step: step.to_string(),
+                default,
+                effective,
+                auto,
+                value,
+                asked,
+            });
+        };
+        let push_simple = |out: &mut Vec<AaaControlSpec>,
+                           name: &'static str,
+                           unit: &'static str,
+                           range: &str,
+                           default: &str,
+                           auto: bool,
+                           value: String| {
+            push(
+                out,
+                name,
+                unit,
+                range.to_string(),
+                "unknown",
+                default.to_string(),
+                "unknown".to_string(),
+                auto,
+                value,
+                None,
+            );
+        };
+        let push_mode = |out: &mut Vec<AaaControlSpec>,
+                         name: &'static str,
+                         modes: &[String],
+                         def_name: &str,
+                         cur: Option<&String>| {
+            if modes.is_empty() {
+                return;
+            }
+            let def = if def_name.is_empty() {
+                modes[0].clone()
+            } else {
+                def_name.to_string()
+            };
+            let val = cur.cloned().unwrap_or_else(|| def.clone());
+            push(
+                out,
+                name,
+                "-",
+                modes.join("|"),
+                "unknown",
+                def,
+                "unknown".to_string(),
+                false,
+                val,
+                None,
+            );
+        };
+        let push_f2 =
+            |out: &mut Vec<AaaControlSpec>, name: &'static str, range: &str, def: &str, v: f64| {
+                push_simple(out, name, "-", range, def, false, format!("{v:.2}"));
+            };
         let (exp_range, exp_eff) = match s.timing {
             Some(t) => (
                 format!("{}..{}", t.exposure_us.0, t.exposure_us.1),
@@ -503,229 +576,122 @@ impl Link {
             _ => (asked, None),
         };
         let mut out = Vec::with_capacity(NAMES.len());
-        out.push(AaaControlSpec {
-            name: "ae",
-            unit: "-",
-            range: "flag".to_string(),
-            step: "unknown".to_string(),
-            default: "on".to_string(),
-            effective: "unknown".to_string(),
-            auto: false,
-            value: on(c.ae_enable),
-            asked: None,
-        });
-        out.push(AaaControlSpec {
-            name: "ev",
-            unit: "stops",
-            range: "-8..8".to_string(),
-            step: "unknown".to_string(),
-            default: "0.00".to_string(),
-            effective: "unknown".to_string(),
-            auto: false,
-            value: format!("{:.2}", c.ev),
-            asked: None,
-        });
-        out.push(AaaControlSpec {
-            name: "ae_exposure_max_us",
-            unit: "us",
-            range: exp_range,
-            step: "unknown".to_string(),
-            default: "auto".to_string(),
-            effective: exp_eff,
-            auto: true,
-            value: opt(exposure_max.0),
-            asked: exposure_max.1.map(|v| v.to_string()),
-        });
-        out.push(AaaControlSpec {
-            name: "ae_gain_max",
-            unit: "milli",
-            range: gain_range,
-            step: "unknown".to_string(),
-            default: "auto".to_string(),
-            effective: gain_eff,
-            auto: true,
-            value: opt(c.gain_max.map(|g| (g * 1000.0).round() as u64)),
-            asked: None,
-        });
-        if !m.exposure_modes.is_empty() {
-            let def = if m.default_exposure_mode.is_empty() {
-                m.exposure_modes[0].clone()
-            } else {
-                m.default_exposure_mode.clone()
-            };
-            let val = c.exposure_mode.clone().unwrap_or_else(|| def.clone());
-            out.push(AaaControlSpec {
-                name: "exposure_mode",
-                unit: "-",
-                range: m.exposure_modes.join("|"),
-                step: "unknown".to_string(),
-                default: def,
-                effective: "unknown".to_string(),
-                auto: false,
-                value: val,
-                asked: None,
-            });
-        }
-        if !m.metering_modes.is_empty() {
-            let def = if m.default_metering_mode.is_empty() {
-                m.metering_modes[0].clone()
-            } else {
-                m.default_metering_mode.clone()
-            };
-            let val = c.metering_mode.clone().unwrap_or_else(|| def.clone());
-            out.push(AaaControlSpec {
-                name: "metering_mode",
-                unit: "-",
-                range: m.metering_modes.join("|"),
-                step: "unknown".to_string(),
-                default: def,
-                effective: "unknown".to_string(),
-                auto: false,
-                value: val,
-                asked: None,
-            });
-        }
-        if !m.constraint_modes.is_empty() {
-            let def = if m.default_constraint_mode.is_empty() {
-                m.constraint_modes[0].clone()
-            } else {
-                m.default_constraint_mode.clone()
-            };
-            let val = c.constraint_mode.clone().unwrap_or_else(|| def.clone());
-            out.push(AaaControlSpec {
-                name: "constraint_mode",
-                unit: "-",
-                range: m.constraint_modes.join("|"),
-                step: "unknown".to_string(),
-                default: def,
-                effective: "unknown".to_string(),
-                auto: false,
-                value: val,
-                asked: None,
-            });
-        }
+        push_simple(&mut out, "ae", "-", "flag", "on", false, on(c.ae_enable));
+        push_simple(
+            &mut out,
+            "ev",
+            "stops",
+            "-8..8",
+            "0.00",
+            false,
+            format!("{:.2}", c.ev),
+        );
+        push(
+            &mut out,
+            "ae_exposure_max_us",
+            "us",
+            exp_range,
+            "unknown",
+            "auto".to_string(),
+            exp_eff,
+            true,
+            opt(exposure_max.0),
+            exposure_max.1.map(|v| v.to_string()),
+        );
+        push(
+            &mut out,
+            "ae_gain_max",
+            "milli",
+            gain_range,
+            "unknown",
+            "auto".to_string(),
+            gain_eff,
+            true,
+            opt(c.gain_max.map(|g| (g * 1000.0).round() as u64)),
+            None,
+        );
+        push_mode(
+            &mut out,
+            "exposure_mode",
+            &m.exposure_modes,
+            &m.default_exposure_mode,
+            c.exposure_mode.as_ref(),
+        );
+        push_mode(
+            &mut out,
+            "metering_mode",
+            &m.metering_modes,
+            &m.default_metering_mode,
+            c.metering_mode.as_ref(),
+        );
+        push_mode(
+            &mut out,
+            "constraint_mode",
+            &m.constraint_modes,
+            &m.default_constraint_mode,
+            c.constraint_mode.as_ref(),
+        );
         if !m.monochrome {
-            out.push(AaaControlSpec {
-                name: "awb",
-                unit: "-",
-                range: "flag".to_string(),
-                step: "unknown".to_string(),
-                default: "on".to_string(),
-                effective: "unknown".to_string(),
-                auto: false,
-                value: on(c.awb_enable),
-                asked: None,
-            });
-            if !m.awb_modes.is_empty() {
-                let def = if m.default_awb_mode.is_empty() {
-                    m.awb_modes[0].clone()
-                } else {
-                    m.default_awb_mode.clone()
-                };
-                let val = c.awb_mode.clone().unwrap_or_else(|| def.clone());
-                out.push(AaaControlSpec {
-                    name: "awb_mode",
-                    unit: "-",
-                    range: m.awb_modes.join("|"),
-                    step: "unknown".to_string(),
-                    default: def,
-                    effective: "unknown".to_string(),
-                    auto: false,
-                    value: val,
-                    asked: None,
-                });
-            }
-            out.push(AaaControlSpec {
-                name: "red_gain",
-                unit: "milli",
-                range: "250..8000".to_string(),
-                step: "10".to_string(),
-                default: "auto".to_string(),
-                effective: "250..8000".to_string(),
-                auto: true,
-                value: opt(c.colour_gains.map(|g| (g.0 * 1000.0).round() as u64)),
-                asked: None,
-            });
-            out.push(AaaControlSpec {
-                name: "blue_gain",
-                unit: "milli",
-                range: "250..8000".to_string(),
-                step: "10".to_string(),
-                default: "auto".to_string(),
-                effective: "250..8000".to_string(),
-                auto: true,
-                value: opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
-                asked: None,
-            });
-            out.push(AaaControlSpec {
-                name: "colour_temperature",
-                unit: "K",
-                range: "1000..20000".to_string(),
-                step: "50".to_string(),
-                default: "auto".to_string(),
-                effective: "1000..20000".to_string(),
-                auto: true,
-                value: opt(c.colour_temperature.map(|k| k.round() as u64)),
-                asked: None,
-            });
+            push_simple(&mut out, "awb", "-", "flag", "on", false, on(c.awb_enable));
+            push_mode(
+                &mut out,
+                "awb_mode",
+                &m.awb_modes,
+                &m.default_awb_mode,
+                c.awb_mode.as_ref(),
+            );
+            push(
+                &mut out,
+                "red_gain",
+                "milli",
+                "250..8000".to_string(),
+                "10",
+                "auto".to_string(),
+                "250..8000".to_string(),
+                true,
+                opt(c.colour_gains.map(|g| (g.0 * 1000.0).round() as u64)),
+                None,
+            );
+            push(
+                &mut out,
+                "blue_gain",
+                "milli",
+                "250..8000".to_string(),
+                "10",
+                "auto".to_string(),
+                "250..8000".to_string(),
+                true,
+                opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
+                None,
+            );
+            push(
+                &mut out,
+                "colour_temperature",
+                "K",
+                "1000..20000".to_string(),
+                "50",
+                "auto".to_string(),
+                "1000..20000".to_string(),
+                true,
+                opt(c.colour_temperature.map(|k| k.round() as u64)),
+                None,
+            );
         }
-        out.push(AaaControlSpec {
-            name: "flicker",
-            unit: "-",
-            range: "off|50|60|auto".to_string(),
-            step: "unknown".to_string(),
-            default: "off".to_string(),
-            effective: "unknown".to_string(),
-            auto: true,
-            value: flicker_name(c.flicker).to_string(),
-            asked: None,
-        });
-        out.push(AaaControlSpec {
-            name: "brightness",
-            unit: "-",
-            range: "-1..1".to_string(),
-            step: "unknown".to_string(),
-            default: "0.00".to_string(),
-            effective: "unknown".to_string(),
-            auto: false,
-            value: format!("{:.2}", c.brightness),
-            asked: None,
-        });
-        out.push(AaaControlSpec {
-            name: "contrast",
-            unit: "-",
-            range: "0..4".to_string(),
-            step: "unknown".to_string(),
-            default: "1.00".to_string(),
-            effective: "unknown".to_string(),
-            auto: false,
-            value: format!("{:.2}", c.contrast),
-            asked: None,
-        });
+        push_simple(
+            &mut out,
+            "flicker",
+            "-",
+            "off|50|60|auto",
+            "off",
+            true,
+            flicker_name(c.flicker).to_string(),
+        );
+        push_f2(&mut out, "brightness", "-1..1", "0.00", c.brightness);
+        push_f2(&mut out, "contrast", "0..4", "1.00", c.contrast);
         if !m.monochrome {
-            out.push(AaaControlSpec {
-                name: "saturation",
-                unit: "-",
-                range: "0..4".to_string(),
-                step: "unknown".to_string(),
-                default: "1.00".to_string(),
-                effective: "unknown".to_string(),
-                auto: false,
-                value: format!("{:.2}", c.saturation),
-                asked: None,
-            });
+            push_f2(&mut out, "saturation", "0..4", "1.00", c.saturation);
         }
-        out.push(AaaControlSpec {
-            name: "sharpness",
-            unit: "-",
-            range: "0..4".to_string(),
-            step: "unknown".to_string(),
-            default: "1.00".to_string(),
-            effective: "unknown".to_string(),
-            auto: false,
-            value: format!("{:.2}", s.sharpness),
-            asked: None,
-        });
+        push_f2(&mut out, "sharpness", "0..4", "1.00", s.sharpness);
         out
     }
 

@@ -284,28 +284,18 @@ impl BayerStats {
             bins,
         };
         match self.config.cfa {
-            Cfa::Rggb => self.count::<S, 0, 1, 2, 3, false>(quads),
-            Cfa::Grbg => self.count::<S, 1, 0, 3, 2, false>(quads),
-            Cfa::Gbrg => self.count::<S, 2, 0, 3, 1, false>(quads),
-            Cfa::Bggr => self.count::<S, 3, 1, 2, 0, false>(quads),
-            Cfa::Mono => self.count::<S, 0, 1, 2, 3, true>(quads),
+            Cfa::Rggb => self.count::<S, false>(quads, 0),
+            Cfa::Grbg => self.count::<S, false>(quads, 2),
+            Cfa::Gbrg => self.count::<S, false>(quads, 1),
+            Cfa::Bggr => self.count::<S, false>(quads, 3),
+            Cfa::Mono => self.count::<S, true>(quads, 0),
         }
     }
 
-    /// Counts a lower row's quads against the stored upper row, R at `PR`, the greens at `PG0`
-    /// and `PG1`, B at `PB` in a quad (or equal-weight luma when `MONO`).
+    /// Counts a lower row's quads against the stored upper row. `cfa_swap` encodes the Bayer
+    /// permutation into RGGB order (bit 0: swap upper/lower rows, bit 1: swap left/right columns).
     #[inline(never)]
-    fn count<
-        S: Copy + Into<u32>,
-        const PR: usize,
-        const PG0: usize,
-        const PG1: usize,
-        const PB: usize,
-        const MONO: bool,
-    >(
-        &mut self,
-        q: Quads<'_, S>,
-    ) {
+    fn count<S: Copy + Into<u32>, const MONO: bool>(&mut self, q: Quads<'_, S>, cfa_swap: u8) {
         let (black, saturation) = (self.black, self.saturation);
         let Quads {
             row,
@@ -331,9 +321,9 @@ impl BayerStats {
             // SAFETY: preconditions match `count_u8_avx2`.
             unsafe {
                 if step == 1 {
-                    self.count_u8_avx2::<PR, PG0, PG1, PB, 2>(bytes, zone_row, n, scale);
+                    self.count_u8_avx2::<2>(bytes, zone_row, n, scale, cfa_swap);
                 } else {
-                    self.count_u8_avx2::<PR, PG0, PG1, PB, 4>(bytes, zone_row, n, scale);
+                    self.count_u8_avx2::<4>(bytes, zone_row, n, scale, cfa_swap);
                 }
             }
             return;
@@ -345,10 +335,11 @@ impl BayerStats {
                 break;
             }
             // A zone's run of quads, summed here and added to the zone once.
-            let mut run = run_quads::<S, PR, PG0, PG1, PB, MONO>(
+            let mut run = run_quads::<S, MONO>(
                 &self.upper[first..end],
                 &row[2 * first * step..],
                 step,
+                cfa_swap,
                 (black, saturation, scale, bins),
                 &mut self.histogram,
             );
@@ -380,21 +371,18 @@ impl BayerStats {
     /// Caller must ensure `STRIDE` is 2 or 4, `scale <= u32::MAX as u64`, `self.black <= 255`,
     /// `self.saturation <= 65535`, `!self.histogram.is_empty()`, and AVX2 is supported.
     #[target_feature(enable = "avx2")]
-    unsafe fn count_u8_avx2<
-        const PR: usize,
-        const PG0: usize,
-        const PG1: usize,
-        const PB: usize,
-        const STRIDE: usize,
-    >(
+    unsafe fn count_u8_avx2<const STRIDE: usize>(
         &mut self,
         row: &[u8],
         zone_row: usize,
         n: usize,
         scale: u64,
+        cfa_swap: u8,
     ) {
         use core::arch::x86_64::*;
 
+        let swap_rows = (cfa_swap & 1) != 0;
+        let swap_cols = (cfa_swap & 2) != 0;
         let (black, saturation) = (self.black, self.saturation);
         let hist_len = self.histogram.len();
         let hist_last = hist_len - 1;
@@ -456,17 +444,27 @@ impl BayerStats {
                 let m4 = _mm256_max_epu16(m2, _mm256_srli_epi32::<16>(m2));
                 let unclipped = _mm256_cmpgt_epi32(sat32, _mm256_and_si256(m4, mask16));
 
-                let u_sub = _mm256_subs_epu16(u_vec, black16);
-                let l_sub = _mm256_subs_epu16(l_vec, black16);
-                let corners = [
-                    _mm256_and_si256(u_sub, mask16),
+                let mut u_sub = _mm256_subs_epu16(u_vec, black16);
+                let mut l_sub = _mm256_subs_epu16(l_vec, black16);
+                if swap_rows {
+                    core::mem::swap(&mut u_sub, &mut l_sub);
+                }
+                if swap_cols {
+                    u_sub = _mm256_or_si256(
+                        _mm256_slli_epi32::<16>(u_sub),
+                        _mm256_srli_epi32::<16>(u_sub),
+                    );
+                    l_sub = _mm256_or_si256(
+                        _mm256_slli_epi32::<16>(l_sub),
+                        _mm256_srli_epi32::<16>(l_sub),
+                    );
+                }
+                let c0 = _mm256_and_si256(u_sub, mask16);
+                let c1 = _mm256_add_epi32(
                     _mm256_srli_epi32::<16>(u_sub),
                     _mm256_and_si256(l_sub, mask16),
-                    _mm256_srli_epi32::<16>(l_sub),
-                ];
-                let c0 = corners[PR];
-                let c1 = _mm256_add_epi32(corners[PG0], corners[PG1]);
-                let c2 = corners[PB];
+                );
+                let c2 = _mm256_srli_epi32::<16>(l_sub);
 
                 let term_r = _mm256_mullo_epi32(c0, c_luma_r);
                 let term_g = _mm256_srli_epi32::<1>(_mm256_mullo_epi32(c1, c_luma_g));
@@ -543,8 +541,9 @@ impl BayerStats {
                     u32::from(chunk[0]),
                     u32::from(chunk[1]),
                 ];
-                accum_quad::<PR, PG0, PG1, PB, false>(
+                accum_quad::<false>(
                     s,
+                    cfa_swap,
                     black,
                     saturation,
                     scale,
@@ -558,8 +557,9 @@ impl BayerStats {
             {
                 let [u0, u1] = upper_seg[done + n_chunks];
                 let s = [u32::from(u0), u32::from(u1), u32::from(b0), u32::from(b1)];
-                accum_quad::<PR, PG0, PG1, PB, false>(
+                accum_quad::<false>(
                     s,
+                    cfa_swap,
                     black,
                     saturation,
                     scale,
@@ -720,37 +720,27 @@ unsafe fn capture_upper_u8_avx2<const STRIDE: usize>(
 /// from the first quad's column on. A free function over slices, so the histogram's stores are
 /// known not to move the slices the loop reads (through `&mut self` every field is reloaded).
 #[inline(always)]
-fn run_quads<
-    S: Copy + Into<u32>,
-    const PR: usize,
-    const PG0: usize,
-    const PG1: usize,
-    const PB: usize,
-    const MONO: bool,
->(
+fn run_quads<S: Copy + Into<u32>, const MONO: bool>(
     upper: &[[u16; 2]],
     row: &[S],
     step: usize,
+    cfa_swap: u8,
     params: (u32, u32, u64, u64),
     histogram: &mut [u64],
 ) -> Run {
     match step {
-        1 => run_quads_stride::<S, PR, PG0, PG1, PB, MONO, 2>(upper, row, params, histogram),
-        2 => run_quads_stride::<S, PR, PG0, PG1, PB, MONO, 4>(upper, row, params, histogram),
-        4 => run_quads_stride::<S, PR, PG0, PG1, PB, MONO, 8>(upper, row, params, histogram),
-        _ => run_quads_var::<S, PR, PG0, PG1, PB, MONO>(upper, row, step, params, histogram),
+        1 => run_quads_stride::<S, MONO, 2>(upper, row, cfa_swap, params, histogram),
+        2 => run_quads_stride::<S, MONO, 4>(upper, row, cfa_swap, params, histogram),
+        4 => run_quads_stride::<S, MONO, 8>(upper, row, cfa_swap, params, histogram),
+        _ => run_quads_var::<S, MONO>(upper, row, step, cfa_swap, params, histogram),
     }
 }
 
 #[inline(always)]
-fn accum_quad<
-    const PR: usize,
-    const PG0: usize,
-    const PG1: usize,
-    const PB: usize,
-    const MONO: bool,
->(
-    s: [u32; 4],
+#[allow(clippy::too_many_arguments)]
+fn accum_quad<const MONO: bool>(
+    mut s: [u32; 4],
+    cfa_swap: u8,
     black: u32,
     saturation: u32,
     scale: u64,
@@ -775,9 +765,17 @@ fn accum_quad<
         run.rgb[2] += u64::from(q) & mask;
         run.count += u32::from(unclipped);
     } else {
-        let c0 = s[PR].saturating_sub(black);
-        let c1 = s[PG0].saturating_sub(black) + s[PG1].saturating_sub(black);
-        let c2 = s[PB].saturating_sub(black);
+        if (cfa_swap & 1) != 0 {
+            s.swap(0, 2);
+            s.swap(1, 3);
+        }
+        if (cfa_swap & 2) != 0 {
+            s.swap(0, 1);
+            s.swap(2, 3);
+        }
+        let c0 = s[0].saturating_sub(black);
+        let c1 = s[1].saturating_sub(black) + s[2].saturating_sub(black);
+        let c2 = s[3].saturating_sub(black);
         let y_sum = LUMA_R * c0 + ((LUMA_G * c1) >> 1) + LUMA_B * c2;
         run.luma += u64::from(y_sum);
         let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
@@ -793,17 +791,10 @@ fn accum_quad<
 /// per-quad bounds checks on `row` and keeps the pixel stride constant, while clamping `bin`
 /// against `histogram.len() - 1` eliminates the per-quad histogram bounds check.
 #[inline(always)]
-fn run_quads_stride<
-    S: Copy + Into<u32>,
-    const PR: usize,
-    const PG0: usize,
-    const PG1: usize,
-    const PB: usize,
-    const MONO: bool,
-    const STRIDE: usize,
->(
+fn run_quads_stride<S: Copy + Into<u32>, const MONO: bool, const STRIDE: usize>(
     upper: &[[u16; 2]],
     row: &[S],
+    cfa_swap: u8,
     (black, saturation, scale, _bins): (u32, u32, u64, u64),
     histogram: &mut [u64],
 ) -> Run {
@@ -840,17 +831,17 @@ fn run_quads_stride<
             c_grp[3][0].into(),
             c_grp[3][1].into(),
         ];
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s0, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s0, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s1, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s1, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s2, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s2, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s3, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s3, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
     }
     for (&[u0, u1], chunk) in u_tail.iter().zip(c_tail) {
@@ -860,8 +851,8 @@ fn run_quads_stride<
             chunk[0].into(),
             chunk[1].into(),
         ];
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
     }
     // Tail quad when `row.len()` is shorter than `n * STRIDE` (e.g. only the final 2 pixels exist).
@@ -870,25 +861,19 @@ fn run_quads_stride<
     {
         let [u0, u1] = upper[n_chunks];
         let s = [u32::from(u0), u32::from(u1), b0.into(), b1.into()];
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
     }
     run
 }
 
 #[inline(always)]
-fn run_quads_var<
-    S: Copy + Into<u32>,
-    const PR: usize,
-    const PG0: usize,
-    const PG1: usize,
-    const PB: usize,
-    const MONO: bool,
->(
+fn run_quads_var<S: Copy + Into<u32>, const MONO: bool>(
     upper: &[[u16; 2]],
     row: &[S],
     step: usize,
+    cfa_swap: u8,
     (black, saturation, scale, _bins): (u32, u32, u64, u64),
     histogram: &mut [u64],
 ) -> Run {
@@ -901,8 +886,8 @@ fn run_quads_var<
             break;
         };
         let s = [u32::from(u0), u32::from(u1), b0.into(), b1.into()];
-        accum_quad::<PR, PG0, PG1, PB, MONO>(
-            s, black, saturation, scale, hist_last, &mut run, histogram,
+        accum_quad::<MONO>(
+            s, cfa_swap, black, saturation, scale, hist_last, &mut run, histogram,
         );
     }
     run
