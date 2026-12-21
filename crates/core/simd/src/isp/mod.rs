@@ -1201,10 +1201,17 @@ pub fn mono_zone_sums_and_bins(
         }
     }
     let (backend, done, mut sums) = outcome.unwrap_or((SimdBackend::Scalar, 0, [0; 3]));
-    let tail =
-        scalar::mono_zone_sums_and_bins(&luma[done..], &mut dst_bins[done..], bins, width - done, sat);
-    for (s, t) in sums.iter_mut().zip(tail) {
-        *s += t;
+    if done < width {
+        let tail = scalar::mono_zone_sums_and_bins(
+            &luma[done..],
+            &mut dst_bins[done..],
+            bins,
+            width - done,
+            sat,
+        );
+        sums[0] += tail[0];
+        sums[1] += tail[1];
+        sums[2] += tail[2];
     }
     (sums, backend)
 }

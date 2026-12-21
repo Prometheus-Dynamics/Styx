@@ -45,6 +45,7 @@ pub(super) trait Vx: Copy {
     unsafe fn mulhrs(a: Self, b: Self) -> Self;
     unsafe fn adds_i16(a: Self, b: Self) -> Self;
     unsafe fn add32(a: Self, b: Self) -> Self;
+    unsafe fn sub32(a: Self, b: Self) -> Self;
     unsafe fn srai32<const N: i32>(a: Self) -> Self;
     unsafe fn srli16<const N: i32>(a: Self) -> Self;
     unsafe fn srai16<const N: i32>(a: Self) -> Self;
@@ -191,6 +192,11 @@ impl Vx for __m128i {
     unsafe fn add32(a: Self, b: Self) -> Self {
         // SAFETY: a register-only vector operation; the feature it needs is the one the calling leaf was entered under, checked by the dispatcher.
         unsafe { _mm_add_epi32(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub32(a: Self, b: Self) -> Self {
+        // SAFETY: a register-only vector operation; the feature it needs is the one the calling leaf was entered under, checked by the dispatcher.
+        unsafe { _mm_sub_epi32(a, b) }
     }
     #[inline(always)]
     unsafe fn srai32<const N: i32>(a: Self) -> Self {
@@ -400,6 +406,11 @@ impl Vx for __m256i {
     unsafe fn add32(a: Self, b: Self) -> Self {
         // SAFETY: a register-only vector operation; the feature it needs is the one the calling leaf was entered under, checked by the dispatcher.
         unsafe { _mm256_add_epi32(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub32(a: Self, b: Self) -> Self {
+        // SAFETY: a register-only vector operation; the feature it needs is the one the calling leaf was entered under, checked by the dispatcher.
+        unsafe { _mm256_sub_epi32(a, b) }
     }
     #[inline(always)]
     unsafe fn srai32<const N: i32>(a: Self) -> Self {

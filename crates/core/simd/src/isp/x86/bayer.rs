@@ -544,7 +544,7 @@ unsafe fn zone_sums<V: Vx>(rgb: [&[u16]; 3], width: usize, sat: u16) -> (usize, 
             rs = V::add32(rs, V::madd16(V::and(r, keep), ones));
             gs = V::add32(gs, V::madd16(V::and(g, keep), ones));
             bs = V::add32(bs, V::madd16(V::and(b, keep), ones));
-            cnt = V::add32(cnt, V::madd16(V::and(keep, ones), ones));
+            cnt = V::sub32(cnt, V::madd16(keep, ones));
             let y = V::srli16::<2>(V::add16(V::add16(r, b), V::add16(V::slli16::<1>(g), two)));
             ls = V::add32(ls, V::madd16(y, ones));
             i += n;
@@ -606,7 +606,7 @@ unsafe fn zone_sums_and_bins<V: Vx>(
             rs = V::add32(rs, V::madd16(V::and(r, keep), ones));
             gs = V::add32(gs, V::madd16(V::and(g, keep), ones));
             bs = V::add32(bs, V::madd16(V::and(b, keep), ones));
-            cnt = V::add32(cnt, V::madd16(V::and(keep, ones), ones));
+            cnt = V::sub32(cnt, V::madd16(keep, ones));
             let y = V::srli16::<2>(V::add16(V::add16(r, b), V::add16(V::slli16::<1>(g), two)));
             ls = V::add32(ls, V::madd16(y, ones));
             st(dst_bins, i, V::mulhi_u16(V::slli16::<4>(y), k));
@@ -668,7 +668,7 @@ unsafe fn mono_zone_sums_and_bins<V: Vx>(
             let y = ld::<V>(luma, i);
             let keep = V::cmplt_i16(y, sat);
             ks = V::add32(ks, V::madd16(V::and(y, keep), ones));
-            cnt = V::add32(cnt, V::madd16(V::and(keep, ones), ones));
+            cnt = V::sub32(cnt, V::madd16(keep, ones));
             ls = V::add32(ls, V::madd16(y, ones));
             st(dst_bins, i, V::mulhi_u16(V::slli16::<4>(y), k));
             i += n;
@@ -720,7 +720,7 @@ unsafe fn mono_zone_sums<V: Vx>(luma: &[u16], width: usize, sat: u16) -> (usize,
             let y = ld::<V>(luma, i);
             let keep = V::cmplt_i16(y, sat);
             ks = V::add32(ks, V::madd16(V::and(y, keep), ones));
-            cnt = V::add32(cnt, V::madd16(V::and(keep, ones), ones));
+            cnt = V::sub32(cnt, V::madd16(keep, ones));
             ls = V::add32(ls, V::madd16(y, ones));
             i += n;
         }

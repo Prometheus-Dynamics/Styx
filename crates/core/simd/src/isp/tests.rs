@@ -1406,30 +1406,37 @@ fn front_u8_matches_scalar_oracle() {
 
 #[test]
 fn zone_sums_and_bins_match_scalar_oracle() {
-    for bins in [1u16, 7, 64, 256, 4096] {
-        for w in [0usize, 1, 7, 8, 9, 15, 16, 33, 129] {
-            let r = words(w, 100 + w as u64 + bins as u64, 4095);
-            let g = words(w, 200 + w as u64 + bins as u64, 4095);
-            let b = words(w, 300 + w as u64 + bins as u64, 4095);
-            let sat = 3900;
-            let mut want_bins = vec![0u16; w];
-            let mut got_bins = vec![0u16; w];
-            let want_sums = scalar::zone_sums_and_bins([&r, &g, &b], &mut want_bins, bins, w, sat);
-            let (got_sums, _) = zone_sums_and_bins([&r, &g, &b], &mut got_bins, bins, w, sat);
-            assert_eq!(got_sums, want_sums, "zone_sums_and_bins sums w={w} bins={bins}");
-            assert_eq!(got_bins, want_bins, "zone_sums_and_bins bins w={w} bins={bins}");
-            assert_eq!(got_sums, scalar::zone_sums([&r, &g, &b], w, sat));
-            let mut separate_bins = vec![0u16; w];
-            scalar::luma_bins_row([&r, &g, &b], &mut separate_bins, bins, w);
-            assert_eq!(got_bins, separate_bins);
+    for bins in [0u16, 1, 7, 64, 256, 1000, 4095, 4096] {
+        for sat in [0u16, 1, 2000, 3900, 4095, 4096] {
+            for w in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129] {
+                let mut r = words(w, 100 + w as u64 + bins as u64 + sat as u64, 4095);
+                let mut g = words(w, 200 + w as u64 + bins as u64 + sat as u64, 4095);
+                let mut b = words(w, 300 + w as u64 + bins as u64 + sat as u64, 4095);
+                if w >= 8 {
+                    let corners = [0u16, 1, 2, 3, 4092, 4093, 4094, 4095];
+                    r[..8].copy_from_slice(&corners);
+                    g[..8].copy_from_slice(&corners);
+                    b[..8].copy_from_slice(&corners);
+                }
+                let mut want_bins = vec![0u16; w];
+                let mut got_bins = vec![0u16; w];
+                let want_sums = scalar::zone_sums_and_bins([&r, &g, &b], &mut want_bins, bins, w, sat);
+                let (got_sums, _) = zone_sums_and_bins([&r, &g, &b], &mut got_bins, bins, w, sat);
+                assert_eq!(got_sums, want_sums, "zone_sums_and_bins sums w={w} bins={bins} sat={sat}");
+                assert_eq!(got_bins, want_bins, "zone_sums_and_bins bins w={w} bins={bins} sat={sat}");
+                assert_eq!(got_sums, scalar::zone_sums([&r, &g, &b], w, sat));
+                let mut separate_bins = vec![0u16; w];
+                scalar::luma_bins_row([&r, &g, &b], &mut separate_bins, bins, w);
+                assert_eq!(got_bins, separate_bins);
 
-            let mut mwant_bins = vec![0u16; w];
-            let mut mgot_bins = vec![0u16; w];
-            let mwant = scalar::mono_zone_sums_and_bins(&g, &mut mwant_bins, bins, w, sat);
-            let (mgot, _) = mono_zone_sums_and_bins(&g, &mut mgot_bins, bins, w, sat);
-            assert_eq!(mgot, mwant, "mono_zone_sums_and_bins sums w={w} bins={bins}");
-            assert_eq!(mgot_bins, mwant_bins, "mono_zone_sums_and_bins bins w={w} bins={bins}");
-            assert_eq!(mgot, scalar::mono_zone_sums(&g, w, sat));
+                let mut mwant_bins = vec![0u16; w];
+                let mut mgot_bins = vec![0u16; w];
+                let mwant = scalar::mono_zone_sums_and_bins(&g, &mut mwant_bins, bins, w, sat);
+                let (mgot, _) = mono_zone_sums_and_bins(&g, &mut mgot_bins, bins, w, sat);
+                assert_eq!(mgot, mwant, "mono_zone_sums_and_bins sums w={w} bins={bins} sat={sat}");
+                assert_eq!(mgot_bins, mwant_bins, "mono_zone_sums_and_bins bins w={w} bins={bins} sat={sat}");
+                assert_eq!(mgot, scalar::mono_zone_sums(&g, w, sat));
+            }
         }
     }
 }

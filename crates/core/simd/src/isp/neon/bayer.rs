@@ -740,33 +740,62 @@ pub(in crate::isp) unsafe fn zone_sums(
     sat: u16,
 ) -> (usize, [u32; 5]) {
     let mut i = 0;
-    // SAFETY: 8 lanes of each row at `i`, `i + 8 <= width`.
+    // SAFETY: 16 (or 8) lanes of each row at `i`; `vhaddq_u16(r, b)` followed by
+    // `vrhaddq_u16(_, g)` equals `(r + 2g + b + 2) >> 2` bit-for-bit for all `u16` inputs.
     unsafe {
         let z = vdupq_n_u32(0);
-        let (mut rs, mut gs, mut bs, mut n, mut ls) = (z, z, z, z, z);
+        let (mut rs0, mut gs0, mut bs0, mut ls0) = (z, z, z, z);
+        let (mut rs1, mut gs1, mut bs1, mut ls1) = (z, z, z, z);
+        let (mut n0, mut n1) = (vdupq_n_s32(0), vdupq_n_s32(0));
         let sat = vdupq_n_u16(sat);
-        while i + 8 <= width {
+        let (pr, pg, pb) = (rgb[0].as_ptr(), rgb[1].as_ptr(), rgb[2].as_ptr());
+        while i + 16 <= width {
+            let (r0, g0, b0) = (
+                vld1q_u16(pr.add(i)),
+                vld1q_u16(pg.add(i)),
+                vld1q_u16(pb.add(i)),
+            );
+            let (r1, g1, b1) = (
+                vld1q_u16(pr.add(i + 8)),
+                vld1q_u16(pg.add(i + 8)),
+                vld1q_u16(pb.add(i + 8)),
+            );
+            let keep0 = vcltq_u16(vmaxq_u16(vmaxq_u16(r0, g0), b0), sat);
+            let keep1 = vcltq_u16(vmaxq_u16(vmaxq_u16(r1, g1), b1), sat);
+            rs0 = vpadalq_u16(rs0, vandq_u16(r0, keep0));
+            gs0 = vpadalq_u16(gs0, vandq_u16(g0, keep0));
+            bs0 = vpadalq_u16(bs0, vandq_u16(b0, keep0));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep0));
+            let y0 = vrhaddq_u16(vhaddq_u16(r0, b0), g0);
+            ls0 = vpadalq_u16(ls0, y0);
+
+            rs1 = vpadalq_u16(rs1, vandq_u16(r1, keep1));
+            gs1 = vpadalq_u16(gs1, vandq_u16(g1, keep1));
+            bs1 = vpadalq_u16(bs1, vandq_u16(b1, keep1));
+            n1 = vpadalq_s16(n1, vreinterpretq_s16_u16(keep1));
+            let y1 = vrhaddq_u16(vhaddq_u16(r1, b1), g1);
+            ls1 = vpadalq_u16(ls1, y1);
+            i += 16;
+        }
+        if i + 8 <= width {
             let (r, g, b) = (ld(rgb[0], i), ld(rgb[1], i), ld(rgb[2], i));
             let keep = vcltq_u16(vmaxq_u16(vmaxq_u16(r, g), b), sat);
-            rs = vpadalq_u16(rs, vandq_u16(r, keep));
-            gs = vpadalq_u16(gs, vandq_u16(g, keep));
-            bs = vpadalq_u16(bs, vandq_u16(b, keep));
-            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
-            let y = vshrq_n_u16::<2>(vaddq_u16(
-                vaddq_u16(r, b),
-                vaddq_u16(vshlq_n_u16::<1>(g), vdupq_n_u16(2)),
-            ));
-            ls = vpadalq_u16(ls, y);
+            rs0 = vpadalq_u16(rs0, vandq_u16(r, keep));
+            gs0 = vpadalq_u16(gs0, vandq_u16(g, keep));
+            bs0 = vpadalq_u16(bs0, vandq_u16(b, keep));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep));
+            let y = vrhaddq_u16(vhaddq_u16(r, b), g);
+            ls0 = vpadalq_u16(ls0, y);
             i += 8;
         }
         (
             i,
             [
-                vaddvq_u32(rs),
-                vaddvq_u32(gs),
-                vaddvq_u32(bs),
-                vaddvq_u32(n),
-                vaddvq_u32(ls),
+                vaddvq_u32(vaddq_u32(rs0, rs1)),
+                vaddvq_u32(vaddq_u32(gs0, gs1)),
+                vaddvq_u32(vaddq_u32(bs0, bs1)),
+                vaddvq_s32(vaddq_s32(n0, n1)).wrapping_neg() as u32,
+                vaddvq_u32(vaddq_u32(ls0, ls1)),
             ],
         )
     }
@@ -775,7 +804,8 @@ pub(in crate::isp) unsafe fn zone_sums(
 /// Fused [`zone_sums`] + [`luma_bins`]: loads R, G, B once and computes luma once.
 ///
 /// # Safety
-/// NEON must be available; `rgb` planes and `dst_bins` hold `width` samples.
+/// NEON must be available; `rgb` planes and `dst_bins` hold `width` 12-bit samples, and
+/// `bins <= 4096`.
 #[target_feature(enable = "neon")]
 pub(in crate::isp) unsafe fn zone_sums_and_bins(
     rgb: [&[u16]; 3],
@@ -785,37 +815,71 @@ pub(in crate::isp) unsafe fn zone_sums_and_bins(
     sat: u16,
 ) -> (usize, [u32; 5]) {
     let mut i = 0;
-    // SAFETY: 8 lanes of each row and `dst_bins` at `i`, `i + 8 <= width`.
+    // SAFETY: 16 (or 8) lanes of each row and `dst_bins` at `i`.
+    // For 12-bit `y <= 4095` and `bins <= 4096`, `y << 3 <= 32760` fits in positive `i16` and
+    // `sqdmulh(y << 3, bins) == (2 * (y * 8) * bins) >> 16 == (y * bins) >> 12` bit-for-bit.
     unsafe {
         let z = vdupq_n_u32(0);
-        let (mut rs, mut gs, mut bs, mut n, mut ls) = (z, z, z, z, z);
+        let (mut rs0, mut gs0, mut bs0, mut ls0) = (z, z, z, z);
+        let (mut rs1, mut gs1, mut bs1, mut ls1) = (z, z, z, z);
+        let (mut n0, mut n1) = (vdupq_n_s32(0), vdupq_n_s32(0));
         let sat = vdupq_n_u16(sat);
-        let two = vdupq_n_u16(2);
-        while i + 8 <= width {
+        let k = vdupq_n_s16(bins as i16);
+        let (pr, pg, pb) = (rgb[0].as_ptr(), rgb[1].as_ptr(), rgb[2].as_ptr());
+        let pd = dst_bins.as_mut_ptr();
+        while i + 16 <= width {
+            let (r0, g0, b0) = (
+                vld1q_u16(pr.add(i)),
+                vld1q_u16(pg.add(i)),
+                vld1q_u16(pb.add(i)),
+            );
+            let (r1, g1, b1) = (
+                vld1q_u16(pr.add(i + 8)),
+                vld1q_u16(pg.add(i + 8)),
+                vld1q_u16(pb.add(i + 8)),
+            );
+            let keep0 = vcltq_u16(vmaxq_u16(vmaxq_u16(r0, g0), b0), sat);
+            let keep1 = vcltq_u16(vmaxq_u16(vmaxq_u16(r1, g1), b1), sat);
+            rs0 = vpadalq_u16(rs0, vandq_u16(r0, keep0));
+            gs0 = vpadalq_u16(gs0, vandq_u16(g0, keep0));
+            bs0 = vpadalq_u16(bs0, vandq_u16(b0, keep0));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep0));
+            let y0 = vrhaddq_u16(vhaddq_u16(r0, b0), g0);
+            ls0 = vpadalq_u16(ls0, y0);
+            let bin0 = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y0)), k);
+            vst1q_u16(pd.add(i), vreinterpretq_u16_s16(bin0));
+
+            rs1 = vpadalq_u16(rs1, vandq_u16(r1, keep1));
+            gs1 = vpadalq_u16(gs1, vandq_u16(g1, keep1));
+            bs1 = vpadalq_u16(bs1, vandq_u16(b1, keep1));
+            n1 = vpadalq_s16(n1, vreinterpretq_s16_u16(keep1));
+            let y1 = vrhaddq_u16(vhaddq_u16(r1, b1), g1);
+            ls1 = vpadalq_u16(ls1, y1);
+            let bin1 = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y1)), k);
+            vst1q_u16(pd.add(i + 8), vreinterpretq_u16_s16(bin1));
+            i += 16;
+        }
+        if i + 8 <= width {
             let (r, g, b) = (ld(rgb[0], i), ld(rgb[1], i), ld(rgb[2], i));
             let keep = vcltq_u16(vmaxq_u16(vmaxq_u16(r, g), b), sat);
-            rs = vpadalq_u16(rs, vandq_u16(r, keep));
-            gs = vpadalq_u16(gs, vandq_u16(g, keep));
-            bs = vpadalq_u16(bs, vandq_u16(b, keep));
-            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
-            let y = vshrq_n_u16::<2>(vaddq_u16(
-                vaddq_u16(r, b),
-                vaddq_u16(vshlq_n_u16::<1>(g), two),
-            ));
-            ls = vpadalq_u16(ls, y);
-            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
-            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
-            st(dst_bins, i, vcombine_u16(lo, hi));
+            rs0 = vpadalq_u16(rs0, vandq_u16(r, keep));
+            gs0 = vpadalq_u16(gs0, vandq_u16(g, keep));
+            bs0 = vpadalq_u16(bs0, vandq_u16(b, keep));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep));
+            let y = vrhaddq_u16(vhaddq_u16(r, b), g);
+            ls0 = vpadalq_u16(ls0, y);
+            let bin = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y)), k);
+            st(dst_bins, i, vreinterpretq_u16_s16(bin));
             i += 8;
         }
         (
             i,
             [
-                vaddvq_u32(rs),
-                vaddvq_u32(gs),
-                vaddvq_u32(bs),
-                vaddvq_u32(n),
-                vaddvq_u32(ls),
+                vaddvq_u32(vaddq_u32(rs0, rs1)),
+                vaddvq_u32(vaddq_u32(gs0, gs1)),
+                vaddvq_u32(vaddq_u32(bs0, bs1)),
+                vaddvq_s32(vaddq_s32(n0, n1)).wrapping_neg() as u32,
+                vaddvq_u32(vaddq_u32(ls0, ls1)),
             ],
         )
     }
@@ -824,7 +888,7 @@ pub(in crate::isp) unsafe fn zone_sums_and_bins(
 /// Fused [`mono_zone_sums`] + [`mono_luma_bins`]: loads `luma` once.
 ///
 /// # Safety
-/// NEON must be available; `luma` and `dst_bins` hold `width` 12-bit samples.
+/// NEON must be available; `luma` and `dst_bins` hold `width` 12-bit samples, and `bins <= 4096`.
 #[target_feature(enable = "neon")]
 pub(in crate::isp) unsafe fn mono_zone_sums_and_bins(
     luma: &[u16],
@@ -834,28 +898,58 @@ pub(in crate::isp) unsafe fn mono_zone_sums_and_bins(
     sat: u16,
 ) -> (usize, [u32; 3]) {
     let mut i = 0;
-    // SAFETY: 8 lanes of `luma` and `dst_bins` at `i`, `i + 8 <= width`.
+    // SAFETY: 16 (or 8) lanes of `luma` and `dst_bins` at `i`.
+    // `sqdmulh(y << 3, bins) == (y * bins) >> 12` for all `y <= 4095`, `bins <= 4096`.
     unsafe {
         let z = vdupq_n_u32(0);
-        let (mut ks, mut n, mut ls) = (z, z, z);
+        let (mut ks0, mut ls0) = (z, z);
+        let (mut ks1, mut ls1) = (z, z);
+        let (mut n0, mut n1) = (vdupq_n_s32(0), vdupq_n_s32(0));
         let sat = vdupq_n_u16(sat);
-        while i + 8 <= width {
+        let k = vdupq_n_s16(bins as i16);
+        let pl = luma.as_ptr();
+        let pd = dst_bins.as_mut_ptr();
+        while i + 16 <= width {
+            let y0 = vld1q_u16(pl.add(i));
+            let y1 = vld1q_u16(pl.add(i + 8));
+            let keep0 = vcltq_u16(y0, sat);
+            let keep1 = vcltq_u16(y1, sat);
+            ks0 = vpadalq_u16(ks0, vandq_u16(y0, keep0));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep0));
+            ls0 = vpadalq_u16(ls0, y0);
+            let bin0 = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y0)), k);
+            vst1q_u16(pd.add(i), vreinterpretq_u16_s16(bin0));
+
+            ks1 = vpadalq_u16(ks1, vandq_u16(y1, keep1));
+            n1 = vpadalq_s16(n1, vreinterpretq_s16_u16(keep1));
+            ls1 = vpadalq_u16(ls1, y1);
+            let bin1 = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y1)), k);
+            vst1q_u16(pd.add(i + 8), vreinterpretq_u16_s16(bin1));
+            i += 16;
+        }
+        if i + 8 <= width {
             let y = ld(luma, i);
             let keep = vcltq_u16(y, sat);
-            ks = vpadalq_u16(ks, vandq_u16(y, keep));
-            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
-            ls = vpadalq_u16(ls, y);
-            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
-            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
-            st(dst_bins, i, vcombine_u16(lo, hi));
+            ks0 = vpadalq_u16(ks0, vandq_u16(y, keep));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep));
+            ls0 = vpadalq_u16(ls0, y);
+            let bin = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y)), k);
+            st(dst_bins, i, vreinterpretq_u16_s16(bin));
             i += 8;
         }
-        (i, [vaddvq_u32(ks), vaddvq_u32(n), vaddvq_u32(ls)])
+        (
+            i,
+            [
+                vaddvq_u32(vaddq_u32(ks0, ks1)),
+                vaddvq_s32(vaddq_s32(n0, n1)).wrapping_neg() as u32,
+                vaddvq_u32(vaddq_u32(ls0, ls1)),
+            ],
+        )
     }
 }
 
 /// # Safety
-/// As [`unpack`]; the rows hold `width` 12-bit samples, `dst` `width`.
+/// As [`unpack`]; the rows hold `width` 12-bit samples, `dst` `width`, and `bins <= 4096`.
 #[target_feature(enable = "neon")]
 pub(in crate::isp) unsafe fn luma_bins(
     rgb: [&[u16]; 3],
@@ -866,16 +960,12 @@ pub(in crate::isp) unsafe fn luma_bins(
     let mut i = 0;
     // SAFETY: 8 lanes of each row at `i`, `i + 8 <= width`.
     unsafe {
-        let two = vdupq_n_u16(2);
+        let k = vdupq_n_s16(bins as i16);
         while i + 8 <= width {
             let (r, g, b) = (ld(rgb[0], i), ld(rgb[1], i), ld(rgb[2], i));
-            let y = vshrq_n_u16::<2>(vaddq_u16(
-                vaddq_u16(r, b),
-                vaddq_u16(vshlq_n_u16::<1>(g), two),
-            ));
-            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
-            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
-            st(dst, i, vcombine_u16(lo, hi));
+            let y = vrhaddq_u16(vhaddq_u16(r, b), g);
+            let bin = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y)), k);
+            st(dst, i, vreinterpretq_u16_s16(bin));
             i += 8;
         }
     }
@@ -891,25 +981,48 @@ pub(in crate::isp) unsafe fn mono_zone_sums(
     sat: u16,
 ) -> (usize, [u32; 3]) {
     let mut i = 0;
-    // SAFETY: 8 lanes of `luma` read at `i`, `i + 8 <= width`.
+    // SAFETY: 16 (or 8) lanes of `luma` read at `i`.
     unsafe {
         let z = vdupq_n_u32(0);
-        let (mut ks, mut n, mut ls) = (z, z, z);
+        let (mut ks0, mut ls0) = (z, z);
+        let (mut ks1, mut ls1) = (z, z);
+        let (mut n0, mut n1) = (vdupq_n_s32(0), vdupq_n_s32(0));
         let sat = vdupq_n_u16(sat);
-        while i + 8 <= width {
+        let pl = luma.as_ptr();
+        while i + 16 <= width {
+            let y0 = vld1q_u16(pl.add(i));
+            let y1 = vld1q_u16(pl.add(i + 8));
+            let keep0 = vcltq_u16(y0, sat);
+            let keep1 = vcltq_u16(y1, sat);
+            ks0 = vpadalq_u16(ks0, vandq_u16(y0, keep0));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep0));
+            ls0 = vpadalq_u16(ls0, y0);
+            ks1 = vpadalq_u16(ks1, vandq_u16(y1, keep1));
+            n1 = vpadalq_s16(n1, vreinterpretq_s16_u16(keep1));
+            ls1 = vpadalq_u16(ls1, y1);
+            i += 16;
+        }
+        if i + 8 <= width {
             let y = ld(luma, i);
             let keep = vcltq_u16(y, sat);
-            ks = vpadalq_u16(ks, vandq_u16(y, keep));
-            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
-            ls = vpadalq_u16(ls, y);
+            ks0 = vpadalq_u16(ks0, vandq_u16(y, keep));
+            n0 = vpadalq_s16(n0, vreinterpretq_s16_u16(keep));
+            ls0 = vpadalq_u16(ls0, y);
             i += 8;
         }
-        (i, [vaddvq_u32(ks), vaddvq_u32(n), vaddvq_u32(ls)])
+        (
+            i,
+            [
+                vaddvq_u32(vaddq_u32(ks0, ks1)),
+                vaddvq_s32(vaddq_s32(n0, n1)).wrapping_neg() as u32,
+                vaddvq_u32(vaddq_u32(ls0, ls1)),
+            ],
+        )
     }
 }
 
 /// # Safety
-/// NEON must be available; `luma` and `dst` hold `width` 12-bit samples.
+/// NEON must be available; `luma` and `dst` hold `width` 12-bit samples, and `bins <= 4096`.
 #[target_feature(enable = "neon")]
 pub(in crate::isp) unsafe fn mono_luma_bins(
     luma: &[u16],
@@ -920,11 +1033,11 @@ pub(in crate::isp) unsafe fn mono_luma_bins(
     let mut i = 0;
     // SAFETY: 8 lanes of `luma` read and 8 lanes written to `dst` at `i`, `i + 8 <= width`.
     unsafe {
+        let k = vdupq_n_s16(bins as i16);
         while i + 8 <= width {
             let y = ld(luma, i);
-            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
-            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
-            st(dst, i, vcombine_u16(lo, hi));
+            let bin = vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16::<3>(y)), k);
+            st(dst, i, vreinterpretq_u16_s16(bin));
             i += 8;
         }
     }
