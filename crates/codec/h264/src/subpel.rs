@@ -88,6 +88,22 @@ impl HalfPel {
         }
         for y in 0..rows {
             let yc = y as isize - PAD as isize;
+            // When all 6 vertical taps clamp to row 0 or row h - 1, `h` matches `g` and `j`
+            // matches `b` bit-for-bit since `1 - 5 + 20 + 20 - 5 + 1 == 32`.
+            if yc + 3 <= 0 {
+                self.h[y * stride..][..stride]
+                    .copy_from_slice(&self.g[top_start..top_start + stride]);
+                self.j[y * stride..][..stride]
+                    .copy_from_slice(&self.b[top_start..top_start + stride]);
+                continue;
+            }
+            if yc - 2 >= h as isize - 1 {
+                self.h[y * stride..][..stride]
+                    .copy_from_slice(&self.g[bot_start..bot_start + stride]);
+                self.j[y * stride..][..stride]
+                    .copy_from_slice(&self.b[bot_start..bot_start + stride]);
+                continue;
+            }
             // Vertical taps: rows yc - 2 to yc + 3, clamped.
             let taps: [usize; 6] = core::array::from_fn(|k| clamp_row(yc - 2 + k as isize));
             let g = &self.g;
@@ -152,13 +168,14 @@ impl HalfPel {
     }
 
     /// Fused SAD of `src`'s 16x16 block at (`x`, `y`) against the quarter-pel prediction from
-    /// `rf` at `mv`, avoiding the intermediate 256-byte prediction buffer on the in-bounds path.
-    pub(super) fn sad(
+    /// `rf` at `mv`, exiting early once the partial SAD reaches `limit`.
+    pub(super) fn sad_limit(
         &self,
         rf: &Plane,
         src: &Plane,
         (x, y): (usize, usize),
         mv: [i32; 2],
+        limit: u32,
     ) -> u32 {
         let (fx, fy) = ((mv[0] & 3) as usize, (mv[1] & 3) as usize);
         let sx = x as isize + (mv[0] >> 2) as isize;
@@ -172,16 +189,26 @@ impl HalfPel {
                     out[r * 16 + c] = sample(rf, sx + c as isize, sy + r as isize, fx, fy);
                 }
             }
-            return h264::sad16(&src.data[y * src.w + x..], src.w, &out, 16);
+            return h264::sad16_limit(&src.data[y * src.w + x..], src.w, &out, 16, limit);
         }
         let at = |dx: isize, dy: isize| {
             ((sy + dy + pad) as usize) * self.stride + (sx + dx + pad) as usize
         };
         let (g, b, hh, j) = (&self.g, &self.b, &self.h, &self.j);
         let src_slice = &src.data[y * src.w + x..];
-        let single = |p: &Vec<u8>, off: usize| h264::sad16(src_slice, src.w, &p[off..], self.stride);
+        let single = |p: &Vec<u8>, off: usize| {
+            h264::sad16_limit(src_slice, src.w, &p[off..], self.stride, limit)
+        };
         let pair = |p: &Vec<u8>, po: usize, q: &Vec<u8>, qo: usize| {
-            h264::sad_avg16(src_slice, src.w, &p[po..], self.stride, &q[qo..], self.stride)
+            h264::sad_avg16_limit(
+                src_slice,
+                src.w,
+                &p[po..],
+                self.stride,
+                &q[qo..],
+                self.stride,
+                limit,
+            )
         };
         match (fx, fy) {
             (0, 0) => single(g, at(0, 0)),

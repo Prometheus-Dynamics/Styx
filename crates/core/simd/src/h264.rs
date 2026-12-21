@@ -86,8 +86,10 @@ pub fn quant1(c: i32, mf: i32, f: i32, qbits: u32) -> i32 {
 pub fn sad16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
     assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-    if super::vector_enabled() && super::X86FeatureSet::detect().sse2 {
-        // SAFETY: SSE2 support was verified and lengths were asserted above.
+    if super::vector_enabled()
+        && (cfg!(target_arch = "x86_64") || super::X86FeatureSet::detect().sse2)
+    {
+        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and lengths were asserted above.
         return unsafe { super::x86::h264::sad16_sse2(a, a_stride, b, b_stride) };
     }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
@@ -116,6 +118,42 @@ pub fn sad16_scalar(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32
     s
 }
 
+/// SAD of two 16x16 blocks with early exit: if the partial sum reaches `limit`, returns a value
+/// `>= limit`; otherwise returns the exact SAD.
+pub fn sad16_limit(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: u32) -> u32 {
+    assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if super::vector_enabled()
+        && (cfg!(target_arch = "x86_64") || super::X86FeatureSet::detect().sse2)
+    {
+        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and lengths were asserted above.
+        return unsafe { super::x86::h264::sad16_limit_sse2(a, a_stride, b, b_stride, limit) };
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if super::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline and lengths were asserted above.
+        return unsafe { super::neon::h264::sad16_limit_neon(a, a_stride, b, b_stride, limit) };
+    }
+    sad16_limit_scalar(a, a_stride, b, b_stride, limit)
+}
+
+/// The scalar early-exit SAD.
+pub fn sad16_limit_scalar(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: u32) -> u32 {
+    let mut s = 0;
+    for r in 0..16 {
+        let (x, y) = (&a[r * a_stride..][..16], &b[r * b_stride..][..16]);
+        s += x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| u32::from(p.abs_diff(*q)))
+            .sum::<u32>();
+        if s >= limit {
+            return s;
+        }
+    }
+    s
+}
+
 fn check_grid(plane: &[u8], stride: usize, (bw, bh): (usize, usize)) {
     assert!(bw > 0 && bh > 0 && stride >= 4 * bw);
     assert!(
@@ -139,6 +177,63 @@ pub fn residual_quant(
     dc: &mut [i32],
     levels: &mut [[i32; 16]],
 ) -> SimdBackend {
+    residual_quant_inner(
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        grid,
+        q,
+        ac_only,
+        dc,
+        levels,
+        None,
+    )
+}
+
+/// Same as [`residual_quant`], also writing each block's 16-bit raster nonzero mask to `masks`
+/// (`(masks[b] >> i) & 1 == 1` iff `levels[b][i] != 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn residual_quant_masks(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    grid: (usize, usize),
+    q: &Quant4,
+    ac_only: bool,
+    dc: &mut [i32],
+    levels: &mut [[i32; 16]],
+    masks: &mut [u16],
+) -> SimdBackend {
+    assert!(masks.len() >= grid.0 * grid.1);
+    residual_quant_inner(
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        grid,
+        q,
+        ac_only,
+        dc,
+        levels,
+        Some(masks),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn residual_quant_inner(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    grid: (usize, usize),
+    q: &Quant4,
+    ac_only: bool,
+    dc: &mut [i32],
+    levels: &mut [[i32; 16]],
+    masks: Option<&mut [u16]>,
+) -> SimdBackend {
     check_grid(src, src_stride, grid);
     check_grid(pred, pred_stride, grid);
     let n = grid.0 * grid.1;
@@ -157,6 +252,7 @@ pub fn residual_quant(
                 ac_only,
                 dc,
                 levels,
+                masks,
             );
         }
         return SimdBackend::X86Avx2;
@@ -175,6 +271,7 @@ pub fn residual_quant(
                 ac_only,
                 dc,
                 levels,
+                masks,
             );
         }
         return SimdBackend::Neon;
@@ -191,6 +288,15 @@ pub fn residual_quant(
         dc,
         levels,
     ) {
+        if let Some(m) = masks {
+            for (dst, lv) in m[..n].iter_mut().zip(&levels[..n]) {
+                let mut bits = 0u16;
+                for (i, &v) in lv.iter().enumerate() {
+                    bits |= u16::from(v != 0) << i;
+                }
+                *dst = bits;
+            }
+        }
         return b;
     }
     residual_quant_scalar(
@@ -204,6 +310,15 @@ pub fn residual_quant(
         dc,
         levels,
     );
+    if let Some(m) = masks {
+        for (dst, lv) in m[..n].iter_mut().zip(&levels[..n]) {
+            let mut bits = 0u16;
+            for (i, &v) in lv.iter().enumerate() {
+                bits |= u16::from(v != 0) << i;
+            }
+            *dst = bits;
+        }
+    }
     SimdBackend::Scalar
 }
 

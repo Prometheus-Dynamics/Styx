@@ -30,10 +30,20 @@ impl Bits {
             let word = (self.acc >> self.n) as u32;
             self.buf.extend_from_slice(&word.to_be_bytes());
         }
-        while self.n >= 8 {
-            self.n -= 8;
-            self.buf.push((self.acc >> self.n) as u8);
-        }
+    }
+
+    /// Reserves `extra` bytes and returns raw accumulator state for tight inner loops.
+    #[inline]
+    pub(super) fn begin_block(&mut self, extra: usize) -> (&mut Vec<u8>, u64, u32) {
+        self.buf.reserve(extra);
+        (&mut self.buf, self.acc, self.n)
+    }
+
+    /// Writes back accumulator state after [`Self::begin_block`].
+    #[inline]
+    pub(super) fn end_block(&mut self, acc: u64, n: u32) {
+        self.acc = acc;
+        self.n = n;
     }
 
     pub(super) fn flag(&mut self, b: bool) {
@@ -73,6 +83,10 @@ impl Bits {
         self.put(1, 1);
         let pad = (8 - self.n % 8) % 8;
         self.put(0, pad);
+        while self.n >= 8 {
+            self.n -= 8;
+            self.buf.push((self.acc >> self.n) as u8);
+        }
     }
 
     /// The bytes so far (whole bytes only; call after [`Self::trailing`]).
@@ -92,6 +106,13 @@ pub(super) fn nal(out: &mut Vec<u8>, ref_idc: u8, kind: u8, rbsp: &[u8]) {
     let mut i = 0usize;
     let mut start = 0usize;
     while i < rbsp.len() {
+        if zeros == 0 && i + 8 <= rbsp.len() {
+            let w = u64::from_ne_bytes(rbsp[i..i + 8].try_into().unwrap());
+            if w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080 == 0 {
+                i += 8;
+                continue;
+            }
+        }
         let b = rbsp[i];
         if b == 0 {
             if zeros >= 2 {

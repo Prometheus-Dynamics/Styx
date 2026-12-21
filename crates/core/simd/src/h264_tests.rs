@@ -89,10 +89,16 @@ fn sad_matches_the_oracle() {
     for (i, (sa, sb)) in [(16, 16), (17, 40), (64, 23)].into_iter().enumerate() {
         let a = bytes(15 * sa + 16, i as u64);
         let b = bytes(15 * sb + 16, !i as u64);
-        assert_eq!(sad16(&a, sa, &b, sb), sad16_scalar(&a, sa, &b, sb));
+        let exact = sad16_scalar(&a, sa, &b, sb);
+        assert_eq!(sad16(&a, sa, &b, sb), exact);
+        assert_eq!(sad16_limit(&a, sa, &b, sb, u32::MAX), exact);
+        assert_eq!(sad16_limit(&a, sa, &b, sb, exact + 1), exact);
+        assert!(sad16_limit(&a, sa, &b, sb, exact) >= exact);
+        assert!(sad16_limit(&a, sa, &b, sb, exact / 2) >= exact / 2);
         // The extremes: every byte 255 apart.
         let (z, f) = (vec![0u8; 15 * sa + 16], vec![255u8; 15 * sb + 16]);
         assert_eq!(sad16(&z, sa, &f, sb), 16 * 16 * 255);
+        assert!(sad16_limit(&z, sa, &f, sb, 1) >= 1);
     }
 }
 
@@ -116,8 +122,10 @@ fn residual_quant_matches_the_oracle() {
                     let q = quant(qp, intra);
                     let (mut dc, mut lv) = (vec![7i32; n + 1], vec![[7i32; 16]; n + 1]);
                     let (mut dc2, mut lv2) = (dc.clone(), lv.clone());
-                    let backend = residual_quant(
+                    let mut masks = vec![0xFFFFu16; n + 1];
+                    let backend = residual_quant_masks(
                         &src, stride, &pred, pstride, grid, &q, ac_only, &mut dc, &mut lv,
+                        &mut masks,
                     );
                     assert_eq!(backend, expected());
                     residual_quant_scalar(
@@ -125,7 +133,14 @@ fn residual_quant_matches_the_oracle() {
                     );
                     assert_eq!(lv, lv2, "{grid:?} qp {qp} intra {intra} ac {ac_only}");
                     assert_eq!(dc, dc2, "{grid:?} qp {qp}");
-                    assert_eq!((dc[n], lv[n]), (7, [7; 16]), "guard");
+                    for b in 0..n {
+                        let want = lv2[b]
+                            .iter()
+                            .enumerate()
+                            .fold(0u16, |m, (i, &v)| m | (u16::from(v != 0) << i));
+                        assert_eq!(masks[b], want, "mask b={b} {grid:?} qp {qp} ac {ac_only}");
+                    }
+                    assert_eq!((dc[n], lv[n], masks[n]), (7, [7; 16], 0xFFFF), "guard");
                 }
             }
         }
@@ -306,11 +321,19 @@ fn sad_avg16_matches_the_oracle() {
         let src = bytes(15 * ss + 16, 11);
         let a = bytes(15 * sa + 16, 13);
         let b = bytes(15 * sb + 16, 17);
+        let exact = sad_avg16_scalar(&src, ss, &a, sa, &b, sb);
+        assert_eq!(sad_avg16(&src, ss, &a, sa, &b, sb), exact);
         assert_eq!(
-            sad_avg16(&src, ss, &a, sa, &b, sb),
-            sad_avg16_scalar(&src, ss, &a, sa, &b, sb)
+            sad_avg16_limit(&src, ss, &a, sa, &b, sb, u32::MAX),
+            exact
         );
+        assert_eq!(
+            sad_avg16_limit(&src, ss, &a, sa, &b, sb, exact + 1),
+            exact
+        );
+        assert!(sad_avg16_limit(&src, ss, &a, sa, &b, sb, exact / 2) >= exact / 2);
     }
     let (z, f) = (vec![0u8; 256], vec![255u8; 256]);
     assert_eq!(sad_avg16(&z, 16, &f, 16, &f, 16), 16 * 16 * 255);
+    assert!(sad_avg16_limit(&z, 16, &f, 16, &f, 16, 1) >= 1);
 }

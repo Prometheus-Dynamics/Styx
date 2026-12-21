@@ -18,18 +18,69 @@ use crate::h264::{LEVEL_MAX, Quant4};
 pub(crate) unsafe fn sad16_neon(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
     let mut ap = a.as_ptr();
     let mut bp = b.as_ptr();
-    let mut acc = vdupq_n_u16(0);
-    for _ in 0..16 {
+    let mut acc0 = vdupq_n_u16(0);
+    let mut acc1 = vdupq_n_u16(0);
+    for _ in 0..4 {
         // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
         unsafe {
-            let va = vld1q_u8(ap);
-            let vb = vld1q_u8(bp);
-            acc = vpadalq_u8(acc, vabdq_u8(va, vb));
+            acc0 = vpadalq_u8(acc0, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(acc1, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc0 = vpadalq_u8(acc0, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(acc1, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
             ap = ap.add(a_stride);
             bp = bp.add(b_stride);
         }
     }
-    vaddlvq_u16(acc)
+    vaddlvq_u16(vaddq_u16(acc0, acc1))
+}
+
+/// Early-exit 16x16 SAD: checks `acc >= limit` after rows 4, 8, and 12.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `a` and `b` must each hold at least
+/// `15 * stride + 16` readable bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn sad16_limit_neon(
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut acc0 = vdupq_n_u16(0);
+    let mut acc1 = vdupq_n_u16(0);
+    for step in 0..4 {
+        // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
+        unsafe {
+            acc0 = vpadalq_u8(acc0, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(acc1, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc0 = vpadalq_u8(acc0, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(acc1, vabdq_u8(vld1q_u8(ap), vld1q_u8(bp)));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+        }
+        if step < 3 {
+            let s = vaddlvq_u16(vaddq_u16(acc0, acc1));
+            if s >= limit {
+                return s;
+            }
+        }
+    }
+    vaddlvq_u16(vaddq_u16(acc0, acc1))
 }
 
 /// Rounded-up mean `(a + b + 1) >> 1` of two 16x16 blocks into `out`.
@@ -78,20 +129,104 @@ pub(crate) unsafe fn sad_avg16_neon(
     let mut sp = src.as_ptr();
     let mut ap = a.as_ptr();
     let mut bp = b.as_ptr();
-    let mut acc = vdupq_n_u16(0);
-    for _ in 0..16 {
+    let mut acc0 = vdupq_n_u16(0);
+    let mut acc1 = vdupq_n_u16(0);
+    for _ in 0..4 {
         // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
         unsafe {
-            let vs = vld1q_u8(sp);
-            let va = vld1q_u8(ap);
-            let vb = vld1q_u8(bp);
-            acc = vpadalq_u8(acc, vabdq_u8(vs, vrhaddq_u8(va, vb)));
+            acc0 = vpadalq_u8(
+                acc0,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(
+                acc1,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc0 = vpadalq_u8(
+                acc0,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(
+                acc1,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
             sp = sp.add(src_stride);
             ap = ap.add(a_stride);
             bp = bp.add(b_stride);
         }
     }
-    vaddlvq_u16(acc)
+    vaddlvq_u16(vaddq_u16(acc0, acc1))
+}
+
+/// Early-exit fused SAD of `src` against `(a + b + 1) >> 1`: checks `acc >= limit` after rows 4, 8, and 12.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `src`, `a`, and `b` must each hold at least
+/// `15 * stride + 16` readable bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn sad_avg16_limit_neon(
+    src: &[u8],
+    src_stride: usize,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut sp = src.as_ptr();
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut acc0 = vdupq_n_u16(0);
+    let mut acc1 = vdupq_n_u16(0);
+    for step in 0..4 {
+        // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
+        unsafe {
+            acc0 = vpadalq_u8(
+                acc0,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(
+                acc1,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc0 = vpadalq_u8(
+                acc0,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            acc1 = vpadalq_u8(
+                acc1,
+                vabdq_u8(vld1q_u8(sp), vrhaddq_u8(vld1q_u8(ap), vld1q_u8(bp))),
+            );
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+        }
+        if step < 3 {
+            let s = vaddlvq_u16(vaddq_u16(acc0, acc1));
+            if s >= limit {
+                return s;
+            }
+        }
+    }
+    vaddlvq_u16(vaddq_u16(acc0, acc1))
 }
 
 /// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for 8 widened `u8` samples.
@@ -413,6 +548,7 @@ pub(crate) unsafe fn residual_quant_neon(
     ac_only: bool,
     dc: &mut [i32],
     levels: &mut [[i32; 16]],
+    mut masks: Option<&mut [u16]>,
 ) {
     let sp = src.as_ptr();
     let pp = pred.as_ptr();
@@ -438,17 +574,19 @@ pub(crate) unsafe fn residual_quant_neon(
             let px = py_base + bx * 4;
             // SAFETY: `check_grid` ensures 4 readable bytes per row for all 4 rows.
             unsafe {
-                let mut r = [vdup_n_s16(0); 4];
-                for (row, dst) in r.iter_mut().enumerate() {
-                    let s4 = sp.add(sx + row * src_stride).cast::<u32>().read_unaligned();
-                    let p4 = pp
-                        .add(px + row * pred_stride)
-                        .cast::<u32>()
-                        .read_unaligned();
-                    let sv = vreinterpret_u8_u32(vdup_n_u32(s4));
-                    let pv = vreinterpret_u8_u32(vdup_n_u32(p4));
-                    *dst = vreinterpret_s16_u16(vget_low_u16(vsubl_u8(sv, pv)));
+                macro_rules! load_row {
+                    ($row:expr) => {{
+                        let s4 = sp.add(sx + $row * src_stride).cast::<u32>().read_unaligned();
+                        let p4 = pp
+                            .add(px + $row * pred_stride)
+                            .cast::<u32>()
+                            .read_unaligned();
+                        let sv = vreinterpret_u8_u32(vdup_n_u32(s4));
+                        let pv = vreinterpret_u8_u32(vdup_n_u32(p4));
+                        vreinterpret_s16_u16(vget_low_u16(vsubl_u8(sv, pv)))
+                    }};
                 }
+                let r = [load_row!(0), load_row!(1), load_row!(2), load_row!(3)];
 
                 // Column butterfly (exact `i16`, max magnitude 9180).
                 let a = vadd_s16(r[0], r[3]);
@@ -487,12 +625,35 @@ pub(crate) unsafe fn residual_quant_neon(
                 };
 
                 let dst_ptr = levels.get_unchecked_mut(b).as_mut_ptr();
-                vst1q_s32(dst_ptr, q4(co[0], mf0));
-                vst1q_s32(dst_ptr.add(4), q4(co[1], mf1));
-                vst1q_s32(dst_ptr.add(8), q4(co[2], mf2));
-                vst1q_s32(dst_ptr.add(12), q4(co[3], mf3));
+                let l0 = q4(co[0], mf0);
+                let l1 = q4(co[1], mf1);
+                let l2 = q4(co[2], mf2);
+                let l3 = q4(co[3], mf3);
+                vst1q_s32(dst_ptr, l0);
+                vst1q_s32(dst_ptr.add(4), l1);
+                vst1q_s32(dst_ptr.add(8), l2);
+                vst1q_s32(dst_ptr.add(12), l3);
                 if ac_only {
                     *dst_ptr = 0;
+                }
+                if let Some(m) = masks.as_deref_mut() {
+                    const BITS0: [u32; 4] = [1, 2, 4, 8];
+                    const BITS1: [u32; 4] = [16, 32, 64, 128];
+                    const BITS2: [u32; 4] = [256, 512, 1024, 2048];
+                    const BITS3: [u32; 4] = [4096, 8192, 16384, 32768];
+                    let z = vdupq_n_s32(0);
+                    let comb = vorrq_u32(
+                        vorrq_u32(
+                            vbicq_u32(vld1q_u32(BITS0.as_ptr()), vceqq_s32(l0, z)),
+                            vbicq_u32(vld1q_u32(BITS1.as_ptr()), vceqq_s32(l1, z)),
+                        ),
+                        vorrq_u32(
+                            vbicq_u32(vld1q_u32(BITS2.as_ptr()), vceqq_s32(l2, z)),
+                            vbicq_u32(vld1q_u32(BITS3.as_ptr()), vceqq_s32(l3, z)),
+                        ),
+                    );
+                    let mask = vaddvq_u32(comb) as u16;
+                    *m.get_unchecked_mut(b) = if ac_only { mask & !1 } else { mask };
                 }
             }
             b += 1;

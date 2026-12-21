@@ -361,8 +361,25 @@ impl StyxH264 {
                 ..
             } => {
                 self.src.y.fill(y, y_stride, 1, (w, h));
-                self.src.u.fill(uv, uv_stride, 2, half);
-                self.src.v.fill(&uv[1..], uv_stride, 2, half);
+                let (cw, ch) = half;
+                let (pw, ph) = (self.src.u.w, self.src.u.h);
+                for r in 0..ch {
+                    let srow = &uv[r * uv_stride..][..cw * 2];
+                    let udst = &mut self.src.u.data[r * pw..][..pw];
+                    let vdst = &mut self.src.v.data[r * pw..][..pw];
+                    styx_simd::deinterleave_uv_row(srow, &mut udst[..cw], &mut vdst[..cw], cw);
+                    if cw < pw {
+                        let lu = udst[cw - 1];
+                        let lv = vdst[cw - 1];
+                        udst[cw..].fill(lu);
+                        vdst[cw..].fill(lv);
+                    }
+                }
+                let last = (ch - 1) * pw;
+                for r in ch..ph {
+                    self.src.u.data.copy_within(last..last + pw, r * pw);
+                    self.src.v.data.copy_within(last..last + pw, r * pw);
+                }
             }
             StyxH264Input::Gray { y, stride, .. } => {
                 self.src.y.fill(y, stride, 1, (w, h));
@@ -393,19 +410,23 @@ impl StyxH264 {
     /// The best Intra16x16 mode for the macroblock, its SAD, and its prediction in `pred`.
     fn best_intra16(&self, at: (usize, usize), pred: &mut [u8; 256]) -> (u8, u32) {
         let mut best = (I16_DC, u32::MAX);
-        let mut last = u8::MAX;
+        let mut buf_b = [0u8; 256];
+        let mut best_buf: &mut [u8; 256] = pred;
+        let mut cand_buf: &mut [u8; 256] = &mut buf_b;
+        let mut swapped = false;
         let xy = (at.0 * 16, at.1 * 16);
         for mode in [I16_VERTICAL, I16_HORIZONTAL, I16_DC] {
-            if picture::intra16(&self.cur.y, at, mode, pred) {
-                last = mode;
-                let s = picture::sad16(&self.src.y, xy, pred);
+            if picture::intra16(&self.cur.y, at, mode, cand_buf) {
+                let s = picture::sad16_limit(&self.src.y, xy, cand_buf, best.1);
                 if s < best.1 {
                     best = (mode, s);
+                    std::mem::swap(&mut best_buf, &mut cand_buf);
+                    swapped = !swapped;
                 }
             }
         }
-        if best.0 != last {
-            picture::intra16(&self.cur.y, at, best.0, pred);
+        if swapped {
+            pred.copy_from_slice(&buf_b);
         }
         best
     }
@@ -448,7 +469,7 @@ impl StyxH264 {
             fp.qpc,
             &fp.sc_c,
         );
-        self.counts.set(at, Some(code), true);
+        self.counts.set(at, Some(code));
         self.motion[at.1 * self.mbs.0 + at.0] = Motion {
             mv: [0, 0],
             ref_idx: -1,
@@ -530,13 +551,14 @@ impl StyxH264 {
             if mv_cost >= limit {
                 return None;
             }
-            let sad = picture::sad16_at(
+            let sad = picture::sad16_at_limit(
                 &self.src.y,
                 (x as usize, y as usize),
                 &self.reference.y,
                 (rx as usize, ry as usize),
+                limit - mv_cost,
             );
-            let total = sad + mv_cost;
+            let total = sad.saturating_add(mv_cost);
             (total < limit).then_some(total)
         };
         let start = [(mvp[0] + 2) >> 2, (mvp[1] + 2) >> 2];
@@ -547,19 +569,25 @@ impl StyxH264 {
         // Neighbours' vectors: left, above and above-right from this picture; this
         // macroblock, the next and the one below as the last picture left them (not coded yet).
         let (bx, by) = (mbx as isize, mby as isize);
-        let neighbours = [(-1, 0), (0, -1), (1, -1), (0, 0), (1, 0), (0, 1)].map(|(dx, dy)| {
-            self.neighbour(bx + dx, by + dy)
-                .filter(|m| m.ref_idx == 0)
-                .map(|m| [m.mv[0] >> 2, m.mv[1] >> 2])
-        });
-        for cand in [Some(start), hint].into_iter().chain(neighbours).flatten() {
+        let mut check_cand = |cand: [i32; 2]| {
             if seen[..n_seen].contains(&cand) {
-                continue;
+                return;
             }
             seen[n_seen] = cand;
             n_seen += 1;
             if let Some(c) = cost(cand, best.1) {
                 best = (cand, c);
+            }
+        };
+        check_cand(start);
+        if let Some(h) = hint {
+            check_cand(h);
+        }
+        for (dx, dy) in [(-1, 0), (0, -1), (1, -1), (0, 0), (1, 0), (0, 1)] {
+            if let Some(m) = self.neighbour(bx + dx, by + dy)
+                && m.ref_idx == 0
+            {
+                check_cand([m.mv[0] >> 2, m.mv[1] >> 2]);
             }
         }
         let mut prev_centre = [i32::MAX, i32::MAX];
@@ -612,7 +640,10 @@ impl StyxH264 {
                 if mv_cost >= best.1 {
                     continue;
                 }
-                let cost = self.half.sad(&self.reference.y, &self.src.y, xy, mv) + mv_cost;
+                let cost = self
+                    .half
+                    .sad_limit(&self.reference.y, &self.src.y, xy, mv, best.1 - mv_cost)
+                    .saturating_add(mv_cost);
                 if cost < best.1 {
                     best = (mv, cost);
                 }
@@ -680,7 +711,7 @@ impl StyxH264 {
             self.cur.y.put(xy.0, xy.1, 16, &pred.0);
             self.cur.u.put(cxy.0, cxy.1, 8, &pred.1);
             self.cur.v.put(cxy.0, cxy.1, 8, &pred.2);
-            self.counts.set(at, None, false);
+            self.counts.set(at, None);
             self.motion[at_i] = Motion {
                 mv: skip_mv,
                 ref_idx: 0,
@@ -697,7 +728,7 @@ impl StyxH264 {
             fp.qpc,
             &fp.sc_c,
         );
-        self.counts.set(at, Some(code), false);
+        self.counts.set(at, Some(code));
         self.motion[at_i] = Motion { mv, ref_idx: 0 };
         self.bits.ue(*skip_run);
         *skip_run = 0;

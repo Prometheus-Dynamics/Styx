@@ -135,8 +135,10 @@ pub fn avg16(
 ) -> SimdBackend {
     assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-    if crate::vector_enabled() && crate::X86FeatureSet::detect().sse2 {
-        // SAFETY: SSE2 support verified and slice lengths asserted above.
+    if crate::vector_enabled()
+        && (cfg!(target_arch = "x86_64") || crate::X86FeatureSet::detect().sse2)
+    {
+        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and slice lengths asserted above.
         unsafe { crate::x86::h264::avg16_sse2(a, a_stride, b, b_stride, out) };
         return SimdBackend::X86Sse2;
     }
@@ -180,8 +182,10 @@ pub fn sad_avg16(
             && b.len() >= 15 * b_stride + 16
     );
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-    if crate::vector_enabled() && crate::X86FeatureSet::detect().sse2 {
-        // SAFETY: SSE2 support verified and slice lengths asserted above.
+    if crate::vector_enabled()
+        && (cfg!(target_arch = "x86_64") || crate::X86FeatureSet::detect().sse2)
+    {
+        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and slice lengths asserted above.
         return unsafe { crate::x86::h264::sad_avg16_sse2(src, src_stride, a, a_stride, b, b_stride) };
     }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
@@ -190,6 +194,67 @@ pub fn sad_avg16(
         return unsafe { crate::neon::h264::sad_avg16_neon(src, src_stride, a, a_stride, b, b_stride) };
     }
     sad_avg16_scalar(src, src_stride, a, a_stride, b, b_stride)
+}
+
+/// Fused SAD of `src` against the rounded-up mean `(a + b + 1) >> 1` with early exit: if the
+/// partial sum reaches `limit`, returns a value `>= limit`; otherwise returns the exact SAD.
+pub fn sad_avg16_limit(
+    src: &[u8],
+    src_stride: usize,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    assert!(
+        src.len() >= 15 * src_stride + 16
+            && a.len() >= 15 * a_stride + 16
+            && b.len() >= 15 * b_stride + 16
+    );
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled()
+        && (cfg!(target_arch = "x86_64") || crate::X86FeatureSet::detect().sse2)
+    {
+        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and slice lengths asserted above.
+        return unsafe {
+            crate::x86::h264::sad_avg16_limit_sse2(src, src_stride, a, a_stride, b, b_stride, limit)
+        };
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
+        return unsafe {
+            crate::neon::h264::sad_avg16_limit_neon(src, src_stride, a, a_stride, b, b_stride, limit)
+        };
+    }
+    sad_avg16_limit_scalar(src, src_stride, a, a_stride, b, b_stride, limit)
+}
+
+/// The scalar early-exit [`sad_avg16_limit`].
+pub fn sad_avg16_limit_scalar(
+    src: &[u8],
+    src_stride: usize,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut s = 0u32;
+    for r in 0..16 {
+        let sr = &src[r * src_stride..][..16];
+        let ar = &a[r * a_stride..][..16];
+        let br = &b[r * b_stride..][..16];
+        for ((&sv, &av), &bv) in sr.iter().zip(ar).zip(br) {
+            let avg = ((u16::from(av) + u16::from(bv) + 1) >> 1) as u8;
+            s += u32::from(sv.abs_diff(avg));
+        }
+        if s >= limit {
+            return s;
+        }
+    }
+    s
 }
 
 /// The scalar [`sad_avg16`].

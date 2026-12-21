@@ -2,7 +2,7 @@
 //! and `run_before`, the level coding as OpenH264's `WriteBlockResidualCavlc` does it.
 
 use crate::bits::Bits;
-use crate::tables::{COEFF_TOKEN, NC_CLASS, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC};
+use crate::tables::{COEFF_TOKEN, NC_CLASS, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC, ZIGZAG};
 
 /// Writes one residual block: `coeffs` in scan order (16 for a 4x4 block, 15 for AC, 4 for
 /// chroma DC), `nc` the predicted count (-1 for chroma DC). Returns `TotalCoeff`.
@@ -30,22 +30,174 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
             total_zeros += 1;
         }
     }
+    emit_block(bits, &level, &run, total, total_zeros, max, nc)
+}
+
+/// Writes one 4x4 residual block directly from raster order (`coeffs[ZIGZAG[from..16]]`),
+/// iterating only over the nonzero bits in `mask` (bit `k` set iff `coeffs[ZIGZAG[k]] != 0`,
+/// with bits below `from` already cleared).
+pub(super) fn block_zigzag(
+    bits: &mut Bits,
+    coeffs: &[i32; 16],
+    from: usize,
+    mask: u16,
+    nc: i32,
+) -> u8 {
     let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
+    let (buf, mut acc, mut n) = bits.begin_block(96);
+    macro_rules! put {
+        ($v:expr, $bits:expr) => {{
+            let v: u32 = $v;
+            let len: u32 = $bits;
+            debug_assert!(len <= 32 && (len == 32 || v >> len == 0));
+            acc = (acc << len) | u64::from(v);
+            n += len;
+            if n >= 32 {
+                n -= 32;
+                let word = (acc >> n) as u32;
+                buf.extend_from_slice(&word.to_be_bytes());
+            }
+        }};
+    }
+
+    let mut rem = u32::from(mask);
+    if rem == 0 {
+        let (code, len) = COEFF_TOKEN[class][0][0];
+        put!(u32::from(code), u32::from(len));
+        bits.end_block(acc, n);
+        return 0;
+    }
+
+    let max = 16 - from;
+    let total = rem.count_ones() as usize;
+    let highest = 31 - rem.leading_zeros();
+    let total_zeros = (highest + 1 - from as u32) - total as u32;
+
+    let mut level = [0i32; 16];
+    let mut run = [0u8; 16];
+    let mut prev = highest;
+    let mut k = 0usize;
+    loop {
+        let idx = 31 - rem.leading_zeros();
+        rem ^= 1 << idx;
+        if k > 0 {
+            run[k - 1] = (prev - idx - 1) as u8;
+            prev = idx;
+        }
+        level[k] = coeffs[usize::from(ZIGZAG[idx as usize])];
+        k += 1;
+        if rem == 0 {
+            break;
+        }
+    }
+
     let mut t1s = 0usize;
     let mut signs = 0u32;
-    while t1s < total.min(3) && level[t1s].abs() == 1 {
+    let t1_lim = total.min(3);
+    while t1s < t1_lim && level[t1s].abs() == 1 {
         signs = signs << 1 | u32::from(level[t1s] < 0);
         t1s += 1;
     }
     let (code, len) = COEFF_TOKEN[class][total][t1s];
-    if total == 0 {
-        bits.put(u32::from(code), u32::from(len));
-        return 0;
-    }
-    bits.put(u32::from(code) << t1s | signs, u32::from(len) + t1s as u32);
+    put!(u32::from(code) << t1s | signs, u32::from(len) + t1s as u32);
 
     let mut suffix_len = u32::from(total > 10 && t1s < 3);
-    for (i, &v) in level.iter().enumerate().take(total).skip(t1s) {
+    for (i, &v) in level[..total].iter().enumerate().skip(t1s) {
+        let mut code = if v > 0 { 2 * v - 2 } else { -2 * v - 1 };
+        if i == t1s && t1s < 3 {
+            code -= 2;
+        }
+        let mut prefix = code >> suffix_len;
+        let mut suffix_size = suffix_len;
+        let mut suffix = code - (prefix << suffix_len);
+        if (14..30).contains(&prefix) && suffix_len == 0 {
+            prefix = 14;
+            suffix = code - 14;
+            suffix_size = 4;
+        } else if prefix >= 15 {
+            prefix = 15;
+            suffix = code - (15 << suffix_len);
+            if suffix_len == 0 {
+                suffix -= 15;
+            }
+            debug_assert!(suffix < 1 << 12, "level {v} too large for Baseline");
+            suffix_size = 12;
+        }
+        put!(
+            (1 << suffix_size) | suffix as u32,
+            prefix as u32 + 1 + suffix_size
+        );
+        if suffix_len == 0 {
+            suffix_len = 1;
+        }
+        if v.unsigned_abs() > 3 << (suffix_len - 1) && suffix_len < 6 {
+            suffix_len += 1;
+        }
+    }
+
+    if total < max {
+        let (code, len) = TOTAL_ZEROS[total][total_zeros as usize];
+        put!(u32::from(code), u32::from(len));
+    }
+    let mut zeros_left = total_zeros as usize;
+    for &r in &run[..total - 1] {
+        if zeros_left == 0 {
+            break;
+        }
+        let (code, len) = RUN_BEFORE[zeros_left.min(7)][usize::from(r)];
+        put!(u32::from(code), u32::from(len));
+        zeros_left -= usize::from(r);
+    }
+    bits.end_block(acc, n);
+    total as u8
+}
+
+#[inline(always)]
+fn emit_block(
+    bits: &mut Bits,
+    level: &[i32; 16],
+    run: &[u8; 16],
+    total: usize,
+    total_zeros: u32,
+    max: usize,
+    nc: i32,
+) -> u8 {
+    let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
+    let (buf, mut acc, mut n) = bits.begin_block(96);
+    macro_rules! put {
+        ($v:expr, $bits:expr) => {{
+            let v: u32 = $v;
+            let len: u32 = $bits;
+            debug_assert!(len <= 32 && (len == 32 || v >> len == 0));
+            acc = (acc << len) | u64::from(v);
+            n += len;
+            if n >= 32 {
+                n -= 32;
+                let word = (acc >> n) as u32;
+                buf.extend_from_slice(&word.to_be_bytes());
+            }
+        }};
+    }
+
+    if total == 0 {
+        let (code, len) = COEFF_TOKEN[class][0][0];
+        put!(u32::from(code), u32::from(len));
+        bits.end_block(acc, n);
+        return 0;
+    }
+
+    let mut t1s = 0usize;
+    let mut signs = 0u32;
+    let t1_lim = total.min(3);
+    while t1s < t1_lim && level[t1s].abs() == 1 {
+        signs = signs << 1 | u32::from(level[t1s] < 0);
+        t1s += 1;
+    }
+    let (code, len) = COEFF_TOKEN[class][total][t1s];
+    put!(u32::from(code) << t1s | signs, u32::from(len) + t1s as u32);
+
+    let mut suffix_len = u32::from(total > 10 && t1s < 3);
+    for (i, &v) in level[..total].iter().enumerate().skip(t1s) {
         let mut code = if v > 0 { 2 * v - 2 } else { -2 * v - 1 };
         if i == t1s && t1s < 3 {
             code -= 2;
@@ -67,9 +219,9 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
             debug_assert!(suffix < 1 << 12, "level {v} too large for Baseline");
             suffix_size = 12;
         }
-        bits.put(
+        put!(
             (1 << suffix_size) | suffix as u32,
-            prefix as u32 + 1 + suffix_size,
+            prefix as u32 + 1 + suffix_size
         );
         if suffix_len == 0 {
             suffix_len = 1;
@@ -85,17 +237,18 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
         } else {
             TOTAL_ZEROS[total][total_zeros as usize]
         };
-        bits.put(u32::from(code), u32::from(len));
+        put!(u32::from(code), u32::from(len));
     }
     let mut zeros_left = total_zeros as usize;
-    for &r in run.iter().take(total - 1) {
+    for &r in &run[..total - 1] {
         if zeros_left == 0 {
             break;
         }
         let (code, len) = RUN_BEFORE[zeros_left.min(7)][usize::from(r)];
-        bits.put(u32::from(code), u32::from(len));
+        put!(u32::from(code), u32::from(len));
         zeros_left -= usize::from(r);
     }
+    bits.end_block(acc, n);
     total as u8
 }
 
