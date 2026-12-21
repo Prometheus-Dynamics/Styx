@@ -229,23 +229,43 @@ pub(crate) unsafe fn sad_avg16_limit_neon(
     vaddlvq_u16(vaddq_u16(acc0, acc1))
 }
 
-/// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for 8 widened `u8` samples.
+/// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for the low 8 `u8` lanes using widening adds.
 #[inline]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sixtap_s16(
-    p0: int16x8_t,
-    p1: int16x8_t,
-    p2: int16x8_t,
-    p3: int16x8_t,
-    p4: int16x8_t,
-    p5: int16x8_t,
+unsafe fn sixtap_u8_lo(
+    p0: uint8x8_t,
+    p1: uint8x8_t,
+    p2: uint8x8_t,
+    p3: uint8x8_t,
+    p4: uint8x8_t,
+    p5: uint8x8_t,
     c5: int16x8_t,
     c20: int16x8_t,
 ) -> int16x8_t {
-    let e05 = vaddq_s16(p0, p5);
-    let e14 = vaddq_s16(p1, p4);
-    let e23 = vaddq_s16(p2, p3);
+    let e05 = vreinterpretq_s16_u16(vaddl_u8(p0, p5));
+    let e14 = vreinterpretq_s16_u16(vaddl_u8(p1, p4));
+    let e23 = vreinterpretq_s16_u16(vaddl_u8(p2, p3));
+    vmlaq_s16(vmlsq_s16(e05, e14, c5), e23, c20)
+}
+
+/// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for the high 8 `u8` lanes using widening adds.
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sixtap_u8_hi(
+    p0: uint8x16_t,
+    p1: uint8x16_t,
+    p2: uint8x16_t,
+    p3: uint8x16_t,
+    p4: uint8x16_t,
+    p5: uint8x16_t,
+    c5: int16x8_t,
+    c20: int16x8_t,
+) -> int16x8_t {
+    let e05 = vreinterpretq_s16_u16(vaddl_high_u8(p0, p5));
+    let e14 = vreinterpretq_s16_u16(vaddl_high_u8(p1, p4));
+    let e23 = vreinterpretq_s16_u16(vaddl_high_u8(p2, p3));
     vmlaq_s16(vmlsq_s16(e05, e14, c5), e23, c20)
 }
 
@@ -260,7 +280,6 @@ pub(crate) unsafe fn hpel_h_neon(src: &[u8], sums: &mut [i16], half: &mut [u8]) 
     let n = sums.len();
     let c5 = vdupq_n_s16(5);
     let c20 = vdupq_n_s16(20);
-    let c16 = vdupq_n_s16(16);
     let zero8 = vdup_n_u8(0);
     let sp = src.as_ptr();
     let sum_p = sums.as_mut_ptr();
@@ -282,31 +301,22 @@ pub(crate) unsafe fn hpel_h_neon(src: &[u8], sums: &mut [i16], half: &mut [u8]) 
             let p4 = vextq_u8::<4>(b0, hi);
             let p5 = vextq_u8::<5>(b0, hi);
 
-            let v_lo = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p0))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p1))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p2))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p3))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p4))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p5))),
+            let v_lo = sixtap_u8_lo(
+                vget_low_u8(p0),
+                vget_low_u8(p1),
+                vget_low_u8(p2),
+                vget_low_u8(p3),
+                vget_low_u8(p4),
+                vget_low_u8(p5),
                 c5,
                 c20,
             );
-            let v_hi = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_high_u8(p0)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p1)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p2)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p3)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p4)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p5)),
-                c5,
-                c20,
-            );
+            let v_hi = sixtap_u8_hi(p0, p1, p2, p3, p4, p5, c5, c20);
             vst1q_s16(sum_p.add(x), v_lo);
             vst1q_s16(sum_p.add(x + 8), v_hi);
 
-            let h_lo = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_lo, c16)));
-            let h_hi = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_hi, c16)));
+            let h_lo = vqrshrun_n_s16::<5>(v_lo);
+            let h_hi = vqrshrun_n_s16::<5>(v_hi);
             vst1q_u8(half_p.add(x), vcombine_u8(h_lo, h_hi));
         }
         x += 16;
@@ -326,19 +336,9 @@ pub(crate) unsafe fn hpel_h_neon(src: &[u8], sums: &mut [i16], half: &mut [u8]) 
             let p4 = vext_u8::<4>(b0, tail);
             let p5 = b5;
 
-            let v = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_u8(p0)),
-                vreinterpretq_s16_u16(vmovl_u8(p1)),
-                vreinterpretq_s16_u16(vmovl_u8(p2)),
-                vreinterpretq_s16_u16(vmovl_u8(p3)),
-                vreinterpretq_s16_u16(vmovl_u8(p4)),
-                vreinterpretq_s16_u16(vmovl_u8(p5)),
-                c5,
-                c20,
-            );
+            let v = sixtap_u8_lo(p0, p1, p2, p3, p4, p5, c5, c20);
             vst1q_s16(sum_p.add(x), v);
-            let h = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v, c16)));
-            vst1_u8(half_p.add(x), h);
+            vst1_u8(half_p.add(x), vqrshrun_n_s16::<5>(v));
         }
         x += 8;
     }
@@ -356,7 +356,6 @@ pub(crate) unsafe fn hpel_v_neon(rows: [&[u8]; 6], out: &mut [u8]) -> usize {
     let n = out.len();
     let c5 = vdupq_n_s16(5);
     let c20 = vdupq_n_s16(20);
-    let c16 = vdupq_n_s16(16);
     let r0 = rows[0].as_ptr();
     let r1 = rows[1].as_ptr();
     let r2 = rows[2].as_ptr();
@@ -376,28 +375,19 @@ pub(crate) unsafe fn hpel_v_neon(rows: [&[u8]; 6], out: &mut [u8]) -> usize {
             let p4 = vld1q_u8(r4.add(x));
             let p5 = vld1q_u8(r5.add(x));
 
-            let v_lo = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p0))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p1))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p2))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p3))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p4))),
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p5))),
+            let v_lo = sixtap_u8_lo(
+                vget_low_u8(p0),
+                vget_low_u8(p1),
+                vget_low_u8(p2),
+                vget_low_u8(p3),
+                vget_low_u8(p4),
+                vget_low_u8(p5),
                 c5,
                 c20,
             );
-            let v_hi = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_high_u8(p0)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p1)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p2)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p3)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p4)),
-                vreinterpretq_s16_u16(vmovl_high_u8(p5)),
-                c5,
-                c20,
-            );
-            let h_lo = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_lo, c16)));
-            let h_hi = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_hi, c16)));
+            let v_hi = sixtap_u8_hi(p0, p1, p2, p3, p4, p5, c5, c20);
+            let h_lo = vqrshrun_n_s16::<5>(v_lo);
+            let h_hi = vqrshrun_n_s16::<5>(v_hi);
             vst1q_u8(op.add(x), vcombine_u8(h_lo, h_hi));
         }
         x += 16;
@@ -406,17 +396,17 @@ pub(crate) unsafe fn hpel_v_neon(rows: [&[u8]; 6], out: &mut [u8]) -> usize {
     if x + 8 <= n {
         // SAFETY: `x + 8 <= n` and every row has length `>= n`.
         unsafe {
-            let v = sixtap_s16(
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r0.add(x)))),
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r1.add(x)))),
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r2.add(x)))),
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r3.add(x)))),
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r4.add(x)))),
-                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r5.add(x)))),
+            let v = sixtap_u8_lo(
+                vld1_u8(r0.add(x)),
+                vld1_u8(r1.add(x)),
+                vld1_u8(r2.add(x)),
+                vld1_u8(r3.add(x)),
+                vld1_u8(r4.add(x)),
+                vld1_u8(r5.add(x)),
                 c5,
                 c20,
             );
-            vst1_u8(op.add(x), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v, c16))));
+            vst1_u8(op.add(x), vqrshrun_n_s16::<5>(v));
         }
         x += 8;
     }
@@ -434,7 +424,6 @@ pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
     let n = out.len();
     let c5 = vdupq_n_s32(5);
     let c20 = vdupq_n_s32(20);
-    let c512 = vdupq_n_s32(512);
     let r0 = rows[0].as_ptr();
     let r1 = rows[1].as_ptr();
     let r2 = rows[2].as_ptr();
@@ -457,16 +446,14 @@ pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
             let e05_lo = vaddl_s16(vget_low_s16(p0), vget_low_s16(p5));
             let e14_lo = vaddl_s16(vget_low_s16(p1), vget_low_s16(p4));
             let e23_lo = vaddl_s16(vget_low_s16(p2), vget_low_s16(p3));
-            let v_lo = vaddq_s32(vmlaq_s32(vmlsq_s32(e05_lo, e14_lo, c5), e23_lo, c20), c512);
-            let s_lo = vshrq_n_s32::<10>(v_lo);
+            let v_lo = vmlaq_s32(vmlsq_s32(e05_lo, e14_lo, c5), e23_lo, c20);
 
             let e05_hi = vaddl_high_s16(p0, p5);
             let e14_hi = vaddl_high_s16(p1, p4);
             let e23_hi = vaddl_high_s16(p2, p3);
-            let v_hi = vaddq_s32(vmlaq_s32(vmlsq_s32(e05_hi, e14_hi, c5), e23_hi, c20), c512);
-            let s_hi = vshrq_n_s32::<10>(v_hi);
+            let v_hi = vmlaq_s32(vmlsq_s32(e05_hi, e14_hi, c5), e23_hi, c20);
 
-            let narrowed = vqmovn_high_s32(vqmovn_s32(s_lo), s_hi);
+            let narrowed = vqrshrn_high_n_s32::<10>(vqrshrn_n_s32::<10>(v_lo), v_hi);
             vst1_u8(op.add(x), vqmovun_s16(narrowed));
         }
         x += 8;
@@ -698,7 +685,6 @@ pub(crate) unsafe fn recon_neon(
             vld1q_s32(scale.as_ptr().add(12)),
         )
     };
-    let c32 = vdupq_n_s32(32);
 
     let mut b = 0usize;
     for by in 0..bh {
@@ -756,10 +742,10 @@ pub(crate) unsafe fn recon_neon(
                 let e2 = vsubq_s32(vshrq_n_s32::<1>(t[1]), t[3]);
                 let e3 = vaddq_s32(t[1], vshrq_n_s32::<1>(t[3]));
                 let o = [
-                    vshrq_n_s32::<6>(vaddq_s32(vaddq_s32(e0, e3), c32)),
-                    vshrq_n_s32::<6>(vaddq_s32(vaddq_s32(e1, e2), c32)),
-                    vshrq_n_s32::<6>(vaddq_s32(vsubq_s32(e1, e2), c32)),
-                    vshrq_n_s32::<6>(vaddq_s32(vsubq_s32(e0, e3), c32)),
+                    vrshrq_n_s32::<6>(vaddq_s32(e0, e3)),
+                    vrshrq_n_s32::<6>(vaddq_s32(e1, e2)),
+                    vrshrq_n_s32::<6>(vsubq_s32(e1, e2)),
+                    vrshrq_n_s32::<6>(vsubq_s32(e0, e3)),
                 ];
 
                 for (row, &rv) in o.iter().enumerate() {
