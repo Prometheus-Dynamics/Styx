@@ -24,6 +24,7 @@
 //!
 //! [`Registry`]: styx_codec_api::Registry
 
+pub mod a733_ve;
 pub mod bitstream;
 pub mod decoder;
 pub mod encode;
@@ -37,7 +38,7 @@ pub mod work;
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};
 pub use encode::{
     CodecBlockInfo, EncoderChoice, HwBlockKind, classify_block, discover_blocks, discover_socket,
-    probe_device, select_encoder,
+    probe_device, select_decoder, select_encoder,
 };
 pub use link::backoff_ns;
 pub use live::LiveSession;

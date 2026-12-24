@@ -19,6 +19,10 @@ pub enum HwBlockKind {
     A733Video,
     /// Rockchip VEPU541/VEPU540 H.264 encoder (`rk-mpp:rkvenc`).
     Rkvenc,
+    /// Kendryte K230 VPU (`k230-vpu` / `mvx` stateful V4L2 M2M codec).
+    K230Vpu,
+    /// Mainline V4L2 M2M H.264/codec block (`vepu121-enc` / `hantro-vpu`).
+    V4l2M2m,
     /// Another `codec.block/1` device not recognized as one of the known encoder blocks.
     Other,
 }
@@ -28,6 +32,8 @@ impl fmt::Display for HwBlockKind {
         match self {
             Self::A733Video => f.write_str("a733-video"),
             Self::Rkvenc => f.write_str("rkvenc"),
+            Self::K230Vpu => f.write_str("k230-vpu"),
+            Self::V4l2M2m => f.write_str("v4l2-m2m"),
             Self::Other => f.write_str("other"),
         }
     }
@@ -45,10 +51,24 @@ pub fn classify_block(name: &str, driver: &str) -> HwBlockKind {
         || n.contains("a733-video")
         || n.contains("1c10000")
         || n.contains("video-codec")
+        || n.contains("cedar-ve2")
     {
         HwBlockKind::A733Video
     } else if d.contains("rkvenc") || d.contains("rk-mpp") || n.contains("rkvenc") {
         HwBlockKind::Rkvenc
+    } else if d.contains("k230-vpu")
+        || d.contains("k230_vpu")
+        || d.contains("mvx")
+        || n.contains("k230-vpu")
+        || n.contains("mvx")
+    {
+        HwBlockKind::K230Vpu
+    } else if d.contains("vepu121")
+        || d.contains("hantro")
+        || n.contains("vepu121")
+        || n.contains("hantro")
+    {
+        HwBlockKind::V4l2M2m
     } else {
         HwBlockKind::Other
     }
@@ -72,8 +92,13 @@ pub struct CodecBlockInfo {
 pub enum EncoderChoice {
     /// Dispatch H.264 IDR jobs to Rockchip `rkvenc` via `codec.block/1` (`crate::rkvenc::RkvencH264`).
     HwRkvenc(CodecBlockInfo),
-    /// Allwinner A733 `a733-video` (`video-codec@1c10000`) detected; falls back to software
-    /// `styx-h264` until the A733 VE register-job ABI is finalized in Lemnos.
+    /// Dispatch H.264 encode jobs to Kendryte K230 VPU (`k230-vpu` / `mvx`) via `codec.block/1`.
+    HwK230Vpu(CodecBlockInfo),
+    /// Dispatch H.264 encode jobs to mainline V4L2 M2M (`vepu121-enc` / `hantro-vpu`) via `codec.block/1`.
+    HwV4l2M2m(CodecBlockInfo),
+    /// Allwinner A733 `a733-video` (`video-codec@1c10000`) detected; job builder is implemented in
+    /// `crate::a733_ve`, and software `styx-h264` runs until `VE_AVC_VLE_LENGTH` read-back lands
+    /// in Lemnos `kernel/rs/regjob_ve.rs`.
     HwA733Pending(CodecBlockInfo),
     /// Pure-Rust software H.264 encoder (`styx-h264`).
     SwH264,
@@ -85,6 +110,8 @@ impl fmt::Display for EncoderChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HwRkvenc(b) => write!(f, "hw-rkvenc:{}", b.name),
+            Self::HwK230Vpu(b) => write!(f, "hw-k230-vpu:{}", b.name),
+            Self::HwV4l2M2m(b) => write!(f, "hw-v4l2-m2m:{}", b.name),
             Self::HwA733Pending(b) => write!(f, "hw-a733-pending:{}->sw-h264", b.name),
             Self::SwH264 => f.write_str("sw-h264"),
             Self::SwJpeg => f.write_str("sw-jpeg"),
@@ -101,10 +128,34 @@ pub fn select_encoder(blocks: &[CodecBlockInfo]) -> EncoderChoice {
     {
         return EncoderChoice::HwRkvenc(rk.clone());
     }
+    if let Some(k230) = blocks
+        .iter()
+        .find(|b| b.kind == HwBlockKind::K230Vpu && b.job_stream.is_some())
+    {
+        return EncoderChoice::HwK230Vpu(k230.clone());
+    }
+    if let Some(m2m) = blocks
+        .iter()
+        .find(|b| b.kind == HwBlockKind::V4l2M2m && b.job_stream.is_some())
+    {
+        return EncoderChoice::HwV4l2M2m(m2m.clone());
+    }
     if let Some(a733) = blocks.iter().find(|b| b.kind == HwBlockKind::A733Video) {
         return EncoderChoice::HwA733Pending(a733.clone());
     }
     EncoderChoice::SwH264
+}
+
+/// Selects the preferred hardware video decoder block from probed `codec.block/1` devices.
+#[must_use]
+pub fn select_decoder(blocks: &[CodecBlockInfo]) -> Option<CodecBlockInfo> {
+    blocks
+        .iter()
+        .find(|b| {
+            matches!(b.kind, HwBlockKind::K230Vpu | HwBlockKind::V4l2M2m | HwBlockKind::Other)
+                && b.job_stream.is_some()
+        })
+        .cloned()
 }
 
 /// Probes a single `DeviceEntry` for its `codec.block/1` `job_stream` name.
@@ -177,11 +228,13 @@ mod tests {
         );
         assert_eq!(classify_block("venc", "rk-mpp:rkvenc"), HwBlockKind::Rkvenc);
         assert_eq!(classify_block("rkvenc0", "platform"), HwBlockKind::Rkvenc);
+        assert_eq!(classify_block("mvx", "k230-vpu"), HwBlockKind::K230Vpu);
+        assert_eq!(classify_block("vepu121-enc", "hantro-vpu"), HwBlockKind::V4l2M2m);
         assert_eq!(classify_block("vdec", "v4l2-stateless"), HwBlockKind::Other);
     }
 
     #[test]
-    fn selects_rkvenc_then_a733_pending_then_sw_h264() {
+    fn selects_rkvenc_then_k230_then_m2m_then_a733_pending_then_sw_h264() {
         assert_eq!(select_encoder(&[]), EncoderChoice::SwH264);
 
         let a733 = CodecBlockInfo {
@@ -218,9 +271,34 @@ mod tests {
             job_stream: Some("jobs".into()),
             probe_error: None,
         };
+        let k230_ready = CodecBlockInfo {
+            index: 3,
+            name: "mvx".into(),
+            driver: "k230-vpu".into(),
+            kind: HwBlockKind::K230Vpu,
+            job_stream: Some("jobs".into()),
+            probe_error: None,
+        };
+        let m2m_ready = CodecBlockInfo {
+            index: 4,
+            name: "vepu121-enc".into(),
+            driver: "hantro-vpu".into(),
+            kind: HwBlockKind::V4l2M2m,
+            job_stream: Some("jobs".into()),
+            probe_error: None,
+        };
         assert_eq!(
-            select_encoder(&[a733, rk_ready.clone()]),
+            select_encoder(&[a733.clone(), m2m_ready.clone()]),
+            EncoderChoice::HwV4l2M2m(m2m_ready.clone())
+        );
+        assert_eq!(
+            select_encoder(&[a733.clone(), m2m_ready, k230_ready.clone()]),
+            EncoderChoice::HwK230Vpu(k230_ready.clone())
+        );
+        assert_eq!(
+            select_encoder(&[a733, k230_ready.clone(), rk_ready.clone()]),
             EncoderChoice::HwRkvenc(rk_ready)
         );
+        assert_eq!(select_decoder(&[k230_ready.clone()]), Some(k230_ready));
     }
 }
