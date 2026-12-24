@@ -543,6 +543,14 @@ pub fn box2_uv_planar_row(
         {
             outcome = neon::box2_uv_planar_row(top, bottom, u_dst, v_dst, pairs);
         }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::box2_uv_planar_row(top, bottom, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::box2_uv_planar_row(top, bottom, u_dst, v_dst, pairs);
+        }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {
             outcome = x86::box2_uv_planar_row(top, bottom, u_dst, v_dst, pairs);
@@ -569,6 +577,14 @@ pub fn yuyv_box2_luma_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usiz
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::yuyv_box2_luma_row(top, bottom, dst, width);
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::yuyv_box2_luma_row(top, bottom, dst, width);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::yuyv_box2_luma_row(top, bottom, dst, width);
         }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {
@@ -607,6 +623,14 @@ pub fn yuyv_box2_chroma_row(
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
         }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {
@@ -650,6 +674,14 @@ pub fn yuyv_to_i420_pair_row(
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::yuyv_to_i420_pair_row(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::yuyv_to_i420_pair_row(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::yuyv_to_i420_pair_row(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs);
         }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {
@@ -697,6 +729,24 @@ pub fn yuyv_box2_i420_quad_row(
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize)> = None;
     if vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::yuyv_box2_i420_quad_row(
+                r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs,
+            );
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::yuyv_box2_i420_quad_row(
+                r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs,
+            );
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::yuyv_box2_i420_quad_row(
+                r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs,
+            );
+        }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {
             outcome = x86::yuyv_box2_i420_quad_row(
@@ -729,6 +779,14 @@ pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize)
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::deinterleave_uv_row(src, u, v, pairs);
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        {
+            outcome = neon32::deinterleave_uv_row(src, u, v, pairs);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            outcome = rvv::deinterleave_uv_row(src, u, v, pairs);
         }
         #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
         {

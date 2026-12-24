@@ -43,7 +43,14 @@ pub fn hardware() -> bool {
     {
         cfg!(target_feature = "fp16")
     }
-    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+    {
+        super::rvv::half::available()
+    }
+    #[cfg(not(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "rvv", target_arch = "riscv64", target_os = "linux")
+    )))]
     {
         false
     }

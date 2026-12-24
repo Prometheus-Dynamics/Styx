@@ -333,6 +333,257 @@ pub(super) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: u
     });
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs into separate `u_dst` and `v_dst` planes.
+pub(super) unsafe fn box2_uv_planar(
+    top: &[u8],
+    bottom: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    let (t, b, u, v) = (
+        top.as_ptr(),
+        bottom.as_ptr(),
+        u_dst.as_mut_ptr(),
+        v_dst.as_mut_ptr(),
+    );
+    // SAFETY: `n <= left` pairs remain in all slices.
+    strips(pairs, |i, left| unsafe {
+        strip!(left, t.add(4 * i), u.add(i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg4e8.v v0, ({s})",
+            "vlseg4e8.v v4, ({b})",
+            "vwaddu.vv v8, v0, v2",
+            "vwaddu.vv v10, v1, v3",
+            "vwaddu.vv v12, v4, v6",
+            "vwaddu.vv v14, v5, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v8, v8, v12",
+            "vadd.vv v10, v10, v14",
+            "vadd.vi v8, v8, 2",
+            "vadd.vi v10, v10, 2",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v0, v8, 2",
+            "vnsrl.wi v1, v10, 2",
+            "vse8.v v0, ({d})",
+            "vse8.v v1, ({vd})",
+        ], b = in(reg) b.add(4 * i), vd = in(reg) v.add(i))
+    });
+}
+
+/// 2x2 box average of YUYV luma (even bytes) directly into `dst`.
+pub(super) unsafe fn yuyv_box2_luma(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) {
+    let (t, b, d) = (top.as_ptr(), bottom.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` output pixels remain (`4n` bytes of each YUYV row).
+    strips(width, |i, left| unsafe {
+        strip!(left, t.add(4 * i), d.add(i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg4e8.v v0, ({s})",
+            "vlseg4e8.v v4, ({b})",
+            "vwaddu.vv v8, v0, v2",
+            "vwaddu.vv v10, v4, v6",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v8, v8, v10",
+            "vadd.vi v8, v8, 2",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v0, v8, 2",
+            "vse8.v v0, ({d})",
+        ], b = in(reg) b.add(4 * i))
+    });
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows into `u_dst` and `v_dst`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_box2_chroma(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
+    let (u, v) = (u_dst.as_mut_ptr(), v_dst.as_mut_ptr());
+    // SAFETY: `n <= left` pairs remain (`8n` bytes of each YUYV row).
+    strips(pairs, |i, left| unsafe {
+        strip!(left, p0.add(8 * i), u.add(i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({s})",
+            "vwaddu.vv v16, v1, v5",
+            "vwaddu.vv v18, v3, v7",
+            "vlseg8e8.v v0, ({q1})",
+            "vwaddu.vv v8, v1, v5",
+            "vwaddu.vv v10, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v8",
+            "vadd.vv v18, v18, v10",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({q2})",
+            "vwaddu.vv v8, v1, v5",
+            "vwaddu.vv v10, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v8",
+            "vadd.vv v18, v18, v10",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({q3})",
+            "vwaddu.vv v8, v1, v5",
+            "vwaddu.vv v10, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v8",
+            "vadd.vv v18, v18, v10",
+            "vadd.vi v16, v16, 4",
+            "vadd.vi v18, v18, 4",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v0, v16, 3",
+            "vnsrl.wi v1, v18, 3",
+            "vse8.v v0, ({d})",
+            "vse8.v v1, ({vd})",
+        ], q1 = in(reg) p1.add(8 * i), q2 = in(reg) p2.add(8 * i),
+           q3 = in(reg) p3.add(8 * i), vd = in(reg) v.add(i))
+    });
+}
+
+/// Fused 2-row YUYV to I420.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_to_i420_pair(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    let (p0, p1) = (r0.as_ptr(), r1.as_ptr());
+    let (y0, y1, u, v) = (
+        y0_dst.as_mut_ptr(),
+        y1_dst.as_mut_ptr(),
+        u_dst.as_mut_ptr(),
+        v_dst.as_mut_ptr(),
+    );
+    // SAFETY: `n <= left` pairs remain (`4n` bytes input, `2n` luma, `n` chroma).
+    strips(pairs, |i, left| unsafe {
+        strip!(left, p0.add(4 * i), y0.add(2 * i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "csrwi vxrm, 0",
+            "vlseg4e8.v v0, ({s})",
+            "vmv.v.v v8, v0",
+            "vmv.v.v v9, v2",
+            "vsseg2e8.v v8, ({d})",
+            "vlseg4e8.v v4, ({q1})",
+            "vmv.v.v v10, v4",
+            "vmv.v.v v11, v6",
+            "vsseg2e8.v v10, ({dy1})",
+            "vaaddu.vv v12, v1, v5",
+            "vaaddu.vv v13, v3, v7",
+            "vse8.v v12, ({du})",
+            "vse8.v v13, ({dv})",
+        ], q1 = in(reg) p1.add(4 * i), dy1 = in(reg) y1.add(2 * i),
+           du = in(reg) u.add(i), dv = in(reg) v.add(i))
+    });
+}
+
+/// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows and one U/V chroma row.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_box2_i420_quad(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
+    let (y0, y1, u, v) = (
+        y0_dst.as_mut_ptr(),
+        y1_dst.as_mut_ptr(),
+        u_dst.as_mut_ptr(),
+        v_dst.as_mut_ptr(),
+    );
+    // SAFETY: `n <= left` pairs remain (`8n` bytes input, `2n` luma, `n` chroma).
+    strips(pairs, |i, left| unsafe {
+        strip!(left, p0.add(8 * i), y0.add(2 * i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({s})",
+            "vwaddu.vv v8, v0, v2",
+            "vwaddu.vv v10, v4, v6",
+            "vwaddu.vv v16, v1, v5",
+            "vwaddu.vv v18, v3, v7",
+            "vlseg8e8.v v0, ({q1})",
+            "vwaddu.vv v12, v0, v2",
+            "vwaddu.vv v14, v4, v6",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v8, v8, v12",
+            "vadd.vv v10, v10, v14",
+            "vadd.vi v8, v8, 2",
+            "vadd.vi v10, v10, 2",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v20, v8, 2",
+            "vnsrl.wi v21, v10, 2",
+            "vsseg2e8.v v20, ({d})",
+            "vwaddu.vv v12, v1, v5",
+            "vwaddu.vv v14, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v12",
+            "vadd.vv v18, v18, v14",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({q2})",
+            "vwaddu.vv v8, v0, v2",
+            "vwaddu.vv v10, v4, v6",
+            "vwaddu.vv v12, v1, v5",
+            "vwaddu.vv v14, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v12",
+            "vadd.vv v18, v18, v14",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vlseg8e8.v v0, ({q3})",
+            "vwaddu.vv v12, v0, v2",
+            "vwaddu.vv v14, v4, v6",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v8, v8, v12",
+            "vadd.vv v10, v10, v14",
+            "vadd.vi v8, v8, 2",
+            "vadd.vi v10, v10, 2",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v20, v8, 2",
+            "vnsrl.wi v21, v10, 2",
+            "vsseg2e8.v v20, ({dy1})",
+            "vwaddu.vv v12, v1, v5",
+            "vwaddu.vv v14, v3, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v16, v16, v12",
+            "vadd.vv v18, v18, v14",
+            "vadd.vi v16, v16, 4",
+            "vadd.vi v18, v18, 4",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v20, v16, 3",
+            "vnsrl.wi v21, v18, 3",
+            "vse8.v v20, ({du})",
+            "vse8.v v21, ({dv})",
+        ], q1 = in(reg) p1.add(8 * i), q2 = in(reg) p2.add(8 * i),
+           q3 = in(reg) p3.add(8 * i), dy1 = in(reg) y1.add(2 * i),
+           du = in(reg) u.add(i), dv = in(reg) v.add(i))
+    });
+}
+
+/// Deinterleaves `pairs` `(U, V)` pairs (`2 * pairs` bytes) into `u` and `v`.
+pub(super) unsafe fn deinterleave_uv(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) {
+    let (s, up, vp) = (src.as_ptr(), u.as_mut_ptr(), v.as_mut_ptr());
+    // SAFETY: `n <= left` pairs remain (`2n` bytes input, `n` bytes each output).
+    strips(pairs, |i, left| unsafe {
+        strip!(left, s.add(2 * i), up.add(i), [
+            "vsetvli {n}, {left}, e8, m2, ta, ma",
+            "vlseg2e8.v v0, ({s})",
+            "vse8.v v0, ({d})",
+            "vse8.v v2, ({dv})",
+        ], dv = in(reg) vp.add(i))
+    });
+}
+
 /// Pixel order reversed: each strip of source pixels `i..i + n` gathered backwards (16-bit
 /// indices `n - 1 - k`, so any vector length works) into output pixels `width - i - n..`.
 pub(super) unsafe fn reverse(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) {

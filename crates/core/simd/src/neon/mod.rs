@@ -177,6 +177,24 @@ pub(super) fn yuyv_to_i420_pair_row(
     done(unsafe { rows::yuyv_to_i420_pair(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs) })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn yuyv_box2_i420_quad_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of the AArch64 baseline; caller sized slices for `pairs`.
+    done(unsafe {
+        rows::yuyv_box2_i420_quad(r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs)
+    })
+}
+
 pub(super) fn deinterleave_uv_row(
     src: &[u8],
     u: &mut [u8],

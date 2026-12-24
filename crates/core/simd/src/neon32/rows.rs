@@ -260,6 +260,249 @@ pub(super) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], steps: u
     }
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs into separate `u_dst` and `v_dst` planes,
+/// 8 output pairs a step.
+pub(super) unsafe fn box2_uv_planar(
+    top: &[u8],
+    bottom: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    steps: usize,
+) {
+    // SAFETY: per the module; each step reads 32 bytes from `top` and `bottom`, writes 8 bytes each.
+    unsafe {
+        block_loop!(top.as_ptr(), u_dst.as_mut_ptr(), steps, [
+            "vld4.8 {{d0, d1, d2, d3}}, [{s}]!",
+            "vld4.8 {{d4, d5, d6, d7}}, [{b}]!",
+            "vaddl.u8 q8, d0, d2",
+            "vaddl.u8 q9, d1, d3",
+            "vaddl.u8 q10, d4, d6",
+            "vaddl.u8 q11, d5, d7",
+            "vadd.u16 q8, q8, q10",
+            "vadd.u16 q9, q9, q11",
+            "vrshrn.u16 d0, q8, #2",
+            "vrshrn.u16 d1, q9, #2",
+            "vst1.8 {{d0}}, [{d}]!",
+            "vst1.8 {{d1}}, [{vd}]!",
+        ], b = inout(reg) bottom.as_ptr() => _,
+           vd = inout(reg) v_dst.as_mut_ptr() => _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q8") _, out("q9") _, out("q10") _, out("q11") _);
+    }
+}
+
+/// 2x2 box average of YUYV luma (even bytes), 8 output pixels a step.
+pub(super) unsafe fn yuyv_box2_luma(top: &[u8], bottom: &[u8], dst: &mut [u8], steps: usize) {
+    // SAFETY: per the module; each step reads 32 bytes from `top` and `bottom`, writes 8 bytes.
+    unsafe {
+        block_loop!(top.as_ptr(), dst.as_mut_ptr(), steps, [
+            "vld4.8 {{d0, d1, d2, d3}}, [{s}]!",
+            "vld4.8 {{d4, d5, d6, d7}}, [{b}]!",
+            "vaddl.u8 q8, d0, d2",
+            "vaddl.u8 q9, d4, d6",
+            "vadd.u16 q8, q8, q9",
+            "vrshrn.u16 d0, q8, #2",
+            "vst1.8 {{d0}}, [{d}]!",
+        ], b = inout(reg) bottom.as_ptr() => _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q8") _, out("q9") _);
+    }
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows, 8 output pairs a step.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_box2_chroma(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    steps: usize,
+) {
+    let mut rows = [r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr()];
+    // SAFETY: per the module; each step reads 64 bytes per row and writes 8 bytes each to `u`/`v`.
+    unsafe {
+        block_loop!(rows.as_mut_ptr(), u_dst.as_mut_ptr(), steps, [
+            "ldr {p}, [{s}, #0]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #0]",
+            "vpaddl.u8 q8, q1",
+            "vpaddl.u8 q9, q3",
+            "ldr {p}, [{s}, #4]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #4]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "ldr {p}, [{s}, #8]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #8]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "ldr {p}, [{s}, #12]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #12]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "vrshrn.u16 d0, q8, #3",
+            "vrshrn.u16 d1, q9, #3",
+            "vst1.8 {{d0}}, [{d}]!",
+            "vst1.8 {{d1}}, [{vd}]!",
+        ], vd = inout(reg) v_dst.as_mut_ptr() => _,
+           p = out(reg) _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q8") _, out("q9") _);
+    }
+}
+
+/// Fused 2-row YUYV to I420, 16 pairs (64 bytes per input row) a step.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_to_i420_pair(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    steps: usize,
+) {
+    let mut dsts = [
+        y0_dst.as_mut_ptr(),
+        y1_dst.as_mut_ptr(),
+        u_dst.as_mut_ptr(),
+        v_dst.as_mut_ptr(),
+    ];
+    // SAFETY: per the module; each step reads 64 bytes per row, writes 32 luma and 16 chroma bytes.
+    unsafe {
+        block_loop!(r0.as_ptr(), dsts.as_mut_ptr(), steps, [
+            "vld4.8 {{d0, d2, d4, d6}}, [{s}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{s}]!",
+            "ldr {p}, [{d}, #0]",
+            "vst2.8 {{d0, d4}}, [{p}]!",
+            "vst2.8 {{d1, d5}}, [{p}]!",
+            "str {p}, [{d}, #0]",
+            "vld4.8 {{d8, d10, d12, d14}}, [{q1}]!",
+            "vld4.8 {{d9, d11, d13, d15}}, [{q1}]!",
+            "ldr {p}, [{d}, #4]",
+            "vst2.8 {{d8, d12}}, [{p}]!",
+            "vst2.8 {{d9, d13}}, [{p}]!",
+            "str {p}, [{d}, #4]",
+            "vrhadd.u8 q1, q1, q5",
+            "vrhadd.u8 q3, q3, q7",
+            "ldr {p}, [{d}, #8]",
+            "vst1.8 {{d2, d3}}, [{p}]!",
+            "str {p}, [{d}, #8]",
+            "ldr {p}, [{d}, #12]",
+            "vst1.8 {{d6, d7}}, [{p}]!",
+            "str {p}, [{d}, #12]",
+        ], q1 = inout(reg) r1.as_ptr() => _,
+           p = out(reg) _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q4") _, out("q5") _, out("q6") _, out("q7") _);
+    }
+}
+
+/// Fused 4-row YUYV 2x2 box downscale directly to I420, 8 chroma pairs (64 bytes/row) a step.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn yuyv_box2_i420_quad(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    steps: usize,
+) {
+    let mut rows = [r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr()];
+    let mut dsts = [
+        y0_dst.as_mut_ptr(),
+        y1_dst.as_mut_ptr(),
+        u_dst.as_mut_ptr(),
+        v_dst.as_mut_ptr(),
+    ];
+    // SAFETY: per the module; each step reads 64 bytes per row, writes 16 luma and 8 chroma bytes.
+    unsafe {
+        block_loop!(rows.as_mut_ptr(), dsts.as_mut_ptr(), steps, [
+            "ldr {p}, [{s}, #0]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #0]",
+            "vpaddl.u8 q8, q1",
+            "vpaddl.u8 q9, q3",
+            "vaddl.u8 q10, d0, d4",
+            "vaddl.u8 q11, d1, d5",
+            "ldr {p}, [{s}, #4]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #4]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "vaddl.u8 q12, d0, d4",
+            "vaddl.u8 q13, d1, d5",
+            "vadd.u16 q10, q10, q12",
+            "vadd.u16 q11, q11, q13",
+            "vrshrn.u16 d0, q10, #2",
+            "vrshrn.u16 d1, q11, #2",
+            "ldr {p}, [{d}, #0]",
+            "vst1.8 {{d0, d1}}, [{p}]!",
+            "str {p}, [{d}, #0]",
+            "ldr {p}, [{s}, #8]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #8]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "vaddl.u8 q10, d0, d4",
+            "vaddl.u8 q11, d1, d5",
+            "ldr {p}, [{s}, #12]",
+            "vld4.8 {{d0, d2, d4, d6}}, [{p}]!",
+            "vld4.8 {{d1, d3, d5, d7}}, [{p}]!",
+            "str {p}, [{s}, #12]",
+            "vpadal.u8 q8, q1",
+            "vpadal.u8 q9, q3",
+            "vaddl.u8 q12, d0, d4",
+            "vaddl.u8 q13, d1, d5",
+            "vadd.u16 q10, q10, q12",
+            "vadd.u16 q11, q11, q13",
+            "vrshrn.u16 d0, q10, #2",
+            "vrshrn.u16 d1, q11, #2",
+            "ldr {p}, [{d}, #4]",
+            "vst1.8 {{d0, d1}}, [{p}]!",
+            "str {p}, [{d}, #4]",
+            "vrshrn.u16 d0, q8, #3",
+            "vrshrn.u16 d1, q9, #3",
+            "ldr {p}, [{d}, #8]",
+            "vst1.8 {{d0}}, [{p}]!",
+            "str {p}, [{d}, #8]",
+            "ldr {p}, [{d}, #12]",
+            "vst1.8 {{d1}}, [{p}]!",
+            "str {p}, [{d}, #12]",
+        ], p = out(reg) _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+           out("q12") _, out("q13") _);
+    }
+}
+
+/// Deinterleaves `pairs` `(U, V)` pairs into `u` and `v`, 16 pairs (32 bytes) a step.
+pub(super) unsafe fn deinterleave_uv(src: &[u8], u: &mut [u8], v: &mut [u8], steps: usize) {
+    // SAFETY: per the module; each step reads 32 bytes and writes 16 bytes each to `u`/`v`.
+    unsafe {
+        block_loop!(src.as_ptr(), u.as_mut_ptr(), steps, [
+            "vld2.8 {{d0, d1, d2, d3}}, [{s}]!",
+            "vst1.8 {{d0, d1}}, [{d}]!",
+            "vst1.8 {{d2, d3}}, [{vd}]!",
+        ], vd = inout(reg) v.as_mut_ptr() => _,
+           out("q0") _, out("q1") _);
+    }
+}
+
 /// Reverse 16 bytes a step of 1-, 2- or 4-byte pixels (`bpp`) or 8 pixels of 3 bytes, the
 /// source read forwards from its start and the output written backwards from `dst_end`, the
 /// last block's start.

@@ -662,3 +662,163 @@ pub(super) unsafe fn luma_bins(rgb: [&[u16]; 3], dst: &mut [u16], bins: u16, ste
         n = inout(reg) steps => _);
     }
 }
+
+/// RAW10 unpacked directly to top-aligned little-endian 16-bit bytes (`sample << 6`), 8 pixels/step.
+pub(super) unsafe fn unpack_raw10_hi_le(src: &[u8], dst: &mut [u8], steps: usize) {
+    // SAFETY: per the module; each step reads 10 bytes and writes 16 bytes.
+    unsafe {
+        neon!([
+            "vld1.8 {{d24, d25, d26, d27}}, [{k}]!",
+            "vld1.16 {{d20, d21, d22, d23}}, [{k}]!",
+            "vld1.16 {{d18, d19}}, [{k}]",
+        ], [
+            "vld1.8 {{d0}}, [{s}]!",
+            "vld1.16 {{d1[0]}}, [{s}]!",
+            "vtbl.8 d4, {{d0, d1}}, d24",
+            "vtbl.8 d5, {{d0, d1}}, d25",
+            "vtbl.8 d6, {{d0, d1}}, d26",
+            "vtbl.8 d7, {{d0, d1}}, d27",
+            "vshl.u16 q2, q2, q11",
+            "vshl.u16 q3, q3, q10",
+            "vand q3, q3, q9",
+            "vorr q2, q2, q3",
+            "vshl.u16 q2, q2, #6",
+            "vst1.16 {{d4, d5}}, [{d}]!",
+        ], [],
+        k = inout(reg) core::ptr::from_ref(&RAW10) => _,
+        s = inout(reg) src.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _);
+    }
+}
+
+/// Widens 8-bit samples to top-aligned little-endian 16-bit bytes (`[0, v]`), 16 samples/step.
+pub(super) unsafe fn widen_u8_hi(src: &[u8], dst: &mut [u8], steps: usize) {
+    // SAFETY: per the module; each step reads 16 bytes and writes 32 bytes.
+    unsafe {
+        neon!([
+            "vmov.i8 q1, #0",
+        ], [
+            "vld1.8 {{d0, d1}}, [{s}]!",
+            "vst2.8 {{d2, d0}}, [{d}]!",
+            "vst2.8 {{d3, d1}}, [{d}]!",
+        ], [],
+        s = inout(reg) src.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _);
+    }
+}
+
+/// Shifts 16-bit samples left (wrapping, `shift & 15`) as little-endian bytes, 8 samples/step.
+pub(super) unsafe fn shl_u16_le(src: &[u16], dst: &mut [u8], shift: u32, steps: usize) {
+    // SAFETY: per the module; each step reads and writes 16 bytes.
+    unsafe {
+        neon!([
+            "vdup.16 q15, {sh}",
+        ], [
+            "vld1.16 {{d0, d1}}, [{s}]!",
+            "vshl.u16 q0, q0, q15",
+            "vst1.16 {{d0, d1}}, [{d}]!",
+        ], [],
+        sh = in(reg) (shift & 15),
+        s = inout(reg) src.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _);
+    }
+}
+
+/// Fused CSI-2 RAW10 unpack + front end (`shift = 6`), 8 pixels (10 input bytes) a step.
+pub(super) unsafe fn front_raw10(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    steps: usize,
+) {
+    let bl = lanes16([black[0], black[1], black[0], black[1]]);
+    let k = [bl, bl];
+    // SAFETY: per the module; `RAW10` loaded into `q9..q13`, `black` into `q14`, `4095` into `q8`.
+    unsafe {
+        neon!([
+            "vld1.8 {{d24, d25, d26, d27}}, [{t}]!",
+            "vld1.16 {{d20, d21, d22, d23}}, [{t}]!",
+            "vld1.16 {{d18, d19}}, [{t}]",
+            "vld1.64 {{d28, d29}}, [{bk}]",
+            "vmvn.i16 q8, #0xF000",
+        ], [
+            "vld1.8 {{d0}}, [{s}]!",
+            "vld1.16 {{d1[0]}}, [{s}]!",
+            "vtbl.8 d4, {{d0, d1}}, d24",
+            "vtbl.8 d5, {{d0, d1}}, d25",
+            "vtbl.8 d6, {{d0, d1}}, d26",
+            "vtbl.8 d7, {{d0, d1}}, d27",
+            "vshl.u16 q2, q2, q11",
+            "vshl.u16 q3, q3, q10",
+            "vand q3, q3, q9",
+            "vorr q2, q2, q3",
+            "vld1.16 {{d2, d3}}, [{g}]!",
+            "vqsub.u16 q2, q2, q14",
+            "vshl.u16 q2, q2, #6",
+            "vmull.u16 q0, d4, d2",
+            "vmull.u16 q1, d5, d3",
+            "vshrn.u32 d4, q0, #16",
+            "vshrn.u32 d5, q1, #16",
+            "vmin.u16 q2, q2, q8",
+            "vst1.16 {{d4, d5}}, [{d}]!",
+        ], [],
+        t = inout(reg) core::ptr::from_ref(&RAW10) => _,
+        bk = in(reg) k.as_ptr(),
+        s = inout(reg) src.as_ptr() => _,
+        g = inout(reg) gains.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _,
+        out("d28") _, out("d29") _);
+    }
+}
+
+/// Histogram bins of monochrome quad luma: `(y * bins) >> 12`, 8 samples a step.
+pub(super) unsafe fn mono_luma_bins(luma: &[u16], dst: &mut [u16], bins: u16, steps: usize) {
+    // SAFETY: per the module.
+    unsafe {
+        neon!([
+            "vdup.16 q13, {bins}",
+        ], [
+            "vld1.16 {{d0, d1}}, [{l}]!",
+            "vmull.u16 q4, d0, d26",
+            "vmull.u16 q5, d1, d27",
+            "vshrn.u32 d0, q4, #12",
+            "vshrn.u32 d1, q5, #12",
+            "vst1.16 {{d0, d1}}, [{d}]!",
+        ], [],
+        bins = in(reg) u32::from(bins),
+        l = inout(reg) luma.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _);
+    }
+}
+
+/// Q15 vertical linear interpolation: `a + (((b - a) * f_q15) >> 15)`, 8 samples a step.
+pub(super) unsafe fn lsc_lerp(a: &[u16], b: &[u16], dst: &mut [u16], f_q15: u16, steps: usize) {
+    // SAFETY: per the module.
+    unsafe {
+        neon!([
+            "vdup.32 q13, {f}",
+        ], [
+            "vld1.16 {{d0, d1}}, [{a}]!",
+            "vld1.16 {{d2, d3}}, [{b}]!",
+            "vsubl.u16 q4, d2, d0",
+            "vsubl.u16 q5, d3, d1",
+            "vmul.i32 q4, q4, q13",
+            "vmul.i32 q5, q5, q13",
+            "vshrn.i32 d4, q4, #15",
+            "vshrn.i32 d5, q5, #15",
+            "vadd.i16 q0, q0, q2",
+            "vst1.16 {{d0, d1}}, [{d}]!",
+        ], [],
+        f = in(reg) u32::from(f_q15),
+        a = inout(reg) a.as_ptr() => _,
+        b = inout(reg) b.as_ptr() => _,
+        d = inout(reg) dst.as_mut_ptr() => _,
+        n = inout(reg) steps => _);
+    }
+}

@@ -95,28 +95,35 @@ pub(super) fn unpack_raw10_row(
 }
 
 pub(super) fn unpack_raw10_hi_le_row(
-    _src: &[u8],
-    _dst: &mut [u8],
-    _width: usize,
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width / 4` RAW10 groups.
+    run(width / 4 * 4, || unsafe {
+        bayer::unpack_raw10_hi_le(src, dst, width / 4)
+    })
 }
 
 pub(super) fn widen_u8_hi_row(
-    _src: &[u8],
-    _dst: &mut [u8],
-    _width: usize,
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width` samples.
+    run(width, || unsafe { bayer::widen_u8_hi(src, dst, width) })
 }
 
 pub(super) fn shl_u16_le_row(
-    _src: &[u16],
-    _dst: &mut [u8],
-    _shift: u32,
-    _width: usize,
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width` samples.
+    run(width, || unsafe {
+        bayer::shl_u16_le(src, dst, shift, width)
+    })
 }
 
 pub(super) fn unpack_raw12_row(
@@ -144,13 +151,16 @@ pub(super) fn front_row(
 }
 
 pub(super) fn front_raw10_row(
-    _src: &[u8],
-    _dst: &mut [u16],
-    _black: [u16; 2],
-    _gains: &[u16],
-    _width: usize,
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width / 4` RAW10 groups.
+    run(width / 4 * 4, || unsafe {
+        bayer::front_raw10(src, dst, black, gains, width / 4)
+    })
 }
 
 pub(super) fn demosaic_bilinear_row(
@@ -301,20 +311,65 @@ pub(super) fn rgb_to_uv_row(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn quad_rgb_narrow_yuv_rows(
-    _top0: &[u16],
-    _bot0: &[u16],
-    _top1: &[u16],
-    _bot1: &[u16],
-    _y0: &mut [u8],
-    _y1: &mut [u8],
-    _u: &mut [u8],
-    _v: &mut [u8],
-    _width: usize,
-    _pattern: CfaOrder,
-    _c: &YuvCoeffs,
-    _interleaved: bool,
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    const CHUNK: usize = 64;
+    let even = width & !1;
+    run(even, || {
+        let mut q0 = [[0u16; CHUNK]; 3];
+        let mut q1 = [[0u16; CHUNK]; 3];
+        let mut top8 = [[0u8; CHUNK]; 3];
+        let mut bot8 = [[0u8; CHUNK]; 3];
+        let mut off = 0;
+        while off < even {
+            let n = (even - off).min(CHUNK);
+            // SAFETY: `run` verified RVV availability; slices hold `2 * n` input samples and `n` outputs.
+            unsafe {
+                let [r0, g0, b0] = &mut q0;
+                bayer::quad_rgb(
+                    &top0[2 * off..],
+                    &bot0[2 * off..],
+                    [&mut r0[..n], &mut g0[..n], &mut b0[..n]],
+                    n,
+                    pattern,
+                );
+                let [r1, g1, b1] = &mut q1;
+                bayer::quad_rgb(
+                    &top1[2 * off..],
+                    &bot1[2 * off..],
+                    [&mut r1[..n], &mut g1[..n], &mut b1[..n]],
+                    n,
+                    pattern,
+                );
+                for ch in 0..3 {
+                    color::narrow(&q0[ch][..n], &mut top8[ch][..n], n);
+                    color::narrow(&q1[ch][..n], &mut bot8[ch][..n], n);
+                }
+                let t = [&top8[0][..n], &top8[1][..n], &top8[2][..n]];
+                let b = [&bot8[0][..n], &bot8[1][..n], &bot8[2][..n]];
+                color::rgb_to_y(t, &mut y0[off..], n, c);
+                color::rgb_to_y(b, &mut y1[off..], n, c);
+                let (cu, cv) = if interleaved {
+                    (&mut u[off..], &mut [][..])
+                } else {
+                    (&mut u[off / 2..], &mut v[off / 2..])
+                };
+                color::rgb_to_uv(t, b, cu, cv, n / 2, c, interleaved);
+            }
+            off += n;
+        }
+    })
 }
 
 pub(super) fn zone_sums(
@@ -342,34 +397,46 @@ pub(super) fn luma_bins_row(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rgb8_pair_to_yuv420_rows(
-    _top: [&[u8]; 3],
-    _bottom: [&[u8]; 3],
-    _y0: &mut [u8],
-    _y1: &mut [u8],
-    _u: &mut [u8],
-    _v: &mut [u8],
-    _width: usize,
-    _c: &YuvCoeffs,
-    _interleaved: bool,
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    let even = width & !1;
+    // SAFETY: `run` checks RVV availability and slices hold `even` pixels.
+    run(even, || unsafe {
+        color::rgb_to_y(top, y0, even, c);
+        color::rgb_to_y(bottom, y1, even, c);
+        color::rgb_to_uv(top, bottom, u, v, even / 2, c, interleaved);
+    })
 }
 
 pub(super) fn mono_luma_bins_row(
-    _luma: &[u16],
-    _dst: &mut [u16],
-    _bins: u16,
-    _width: usize,
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width` samples.
+    run(width, || unsafe {
+        bayer::mono_luma_bins(luma, dst, bins, width)
+    })
 }
 
 pub(super) fn lsc_lerp_row(
-    _a: &[u16],
-    _b: &[u16],
-    _dst: &mut [u16],
-    _f_q15: u16,
-    _width: usize,
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
 ) -> Option<(SimdBackend, usize)> {
-    None
+    // SAFETY: `run` checks RVV availability and slices hold `width` samples.
+    run(width, || unsafe {
+        bayer::lsc_lerp(a, b, dst, f_q15, width)
+    })
 }

@@ -527,3 +527,56 @@ pub(crate) unsafe fn yuyv_to_i420_pair(
     }
     blocks * 16
 }
+
+/// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows (`2 * pairs` bytes each)
+/// and one U/V chroma row (`pairs` bytes each), reading each input row once.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); each input row holds `pairs * 8` bytes,
+/// `y0_dst`/`y1_dst` hold `pairs * 2` bytes, `u_dst`/`v_dst` hold `pairs` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_box2_i420_quad(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 8;
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (8 8-byte chroma blocks = 16 output Y pixels) of each row.
+        unsafe {
+            let off = i * 64;
+            let a0 = vld4q_u8(r0.as_ptr().add(off));
+            let a1 = vld4q_u8(r1.as_ptr().add(off));
+            let a2 = vld4q_u8(r2.as_ptr().add(off));
+            let a3 = vld4q_u8(r3.as_ptr().add(off));
+
+            let luma_pair = |x: uint8x16x4_t, y: uint8x16x4_t| {
+                let lo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(x.0), vget_low_u8(x.2)),
+                    vaddl_u8(vget_low_u8(y.0), vget_low_u8(y.2)),
+                );
+                let hi = vaddq_u16(
+                    vaddl_u8(vget_high_u8(x.0), vget_high_u8(x.2)),
+                    vaddl_u8(vget_high_u8(y.0), vget_high_u8(y.2)),
+                );
+                vcombine_u8(vrshrn_n_u16::<2>(lo), vrshrn_n_u16::<2>(hi))
+            };
+
+            vst1q_u8(y0_dst.as_mut_ptr().add(i * 16), luma_pair(a0, a1));
+            vst1q_u8(y1_dst.as_mut_ptr().add(i * 16), luma_pair(a2, a3));
+
+            let u = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(a0.1), a1.1), a2.1), a3.1);
+            let v = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(a0.3), a1.3), a2.3), a3.3);
+            vst1_u8(u_dst.as_mut_ptr().add(i * 8), vrshrn_n_u16::<3>(u));
+            vst1_u8(v_dst.as_mut_ptr().add(i * 8), vrshrn_n_u16::<3>(v));
+        }
+    }
+    blocks * 8
+}

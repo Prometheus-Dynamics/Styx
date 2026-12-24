@@ -632,3 +632,165 @@ pub(super) unsafe fn luma_bins(rgb: [&[u16]; 3], dst: &mut [u16], bins: u16, wid
            d = in(reg) d.add(i), bins = in(reg) bins as usize)
     });
 }
+
+/// RAW10 unpacked directly to top-aligned little-endian 16-bit bytes (`sample << 6`).
+pub(super) unsafe fn unpack_raw10_hi_le(src: &[u8], dst: &mut [u8], groups: usize) {
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` groups remain (`5n` input bytes, `8n` output bytes).
+    strips(groups, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg5e8.v v1, ({s})",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vzext.vf2 v16, v5",
+            "vzext.vf2 v8, v1",
+            "vsll.vi v8, v8, 8",
+            "vand.vi v18, v16, 3",
+            "vsll.vi v18, v18, 6",
+            "vor.vv v8, v8, v18",
+            "vzext.vf2 v10, v2",
+            "vsll.vi v10, v10, 8",
+            "vsrl.vi v18, v16, 2",
+            "vand.vi v18, v18, 3",
+            "vsll.vi v18, v18, 6",
+            "vor.vv v10, v10, v18",
+            "vzext.vf2 v12, v3",
+            "vsll.vi v12, v12, 8",
+            "vsrl.vi v18, v16, 4",
+            "vand.vi v18, v18, 3",
+            "vsll.vi v18, v18, 6",
+            "vor.vv v12, v12, v18",
+            "vzext.vf2 v14, v4",
+            "vsll.vi v14, v14, 8",
+            "vsrl.vi v18, v16, 6",
+            "vsll.vi v18, v18, 6",
+            "vor.vv v14, v14, v18",
+            "vsseg4e16.v v8, ({d})",
+        ], left = in(reg) left, s = in(reg) s.add(5 * i), d = in(reg) d.add(8 * i))
+    });
+}
+
+/// Widens 8-bit samples to top-aligned little-endian 16-bit bytes (`[0, v]`).
+pub(super) unsafe fn widen_u8_hi(src: &[u8], dst: &mut [u8], width: usize) {
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` samples remain (`n` input bytes, `2n` output bytes).
+    strips(width, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e8, m2, ta, ma",
+            "vmv.v.i v0, 0",
+            "vle8.v v2, ({s})",
+            "vsseg2e8.v v0, ({d})",
+        ], left = in(reg) left, s = in(reg) s.add(i), d = in(reg) d.add(2 * i))
+    });
+}
+
+/// Shifts 16-bit samples left (wrapping, i.e. `shift & 15`) and stores little-endian bytes.
+pub(super) unsafe fn shl_u16_le(src: &[u16], dst: &mut [u8], shift: u32, width: usize) {
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    let sh = (shift & 15) as usize;
+    // SAFETY: `n <= left` samples remain (`2n` bytes each).
+    strips(width, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e16, m2, ta, ma",
+            "vle16.v v0, ({s})",
+            "vsll.vx v0, v0, {sh}",
+            "vse16.v v0, ({d})",
+        ], left = in(reg) left, s = in(reg) s.add(i), d = in(reg) d.add(2 * i), sh = in(reg) sh)
+    });
+}
+
+/// Fused CSI-2 RAW10 unpack + front end (`shift = 6`) for `groups` groups of 4 pixels.
+pub(super) unsafe fn front_raw10(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    groups: usize,
+) {
+    let (s, d, g) = (src.as_ptr(), dst.as_mut_ptr(), gains.as_ptr());
+    // SAFETY: `n <= left` groups remain (`5n` input bytes, `4n` u16 samples & gains).
+    strips(groups, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg5e8.v v1, ({s})",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vzext.vf2 v16, v5",
+            "vzext.vf2 v8, v1",
+            "vsll.vi v8, v8, 2",
+            "vand.vi v18, v16, 3",
+            "vor.vv v8, v8, v18",
+            "vzext.vf2 v10, v2",
+            "vsll.vi v10, v10, 2",
+            "vsrl.vi v18, v16, 2",
+            "vand.vi v18, v18, 3",
+            "vor.vv v10, v10, v18",
+            "vzext.vf2 v12, v3",
+            "vsll.vi v12, v12, 2",
+            "vsrl.vi v18, v16, 4",
+            "vand.vi v18, v18, 3",
+            "vor.vv v12, v12, v18",
+            "vzext.vf2 v14, v4",
+            "vsll.vi v14, v14, 2",
+            "vsrl.vi v18, v16, 6",
+            "vor.vv v14, v14, v18",
+            "vlseg4e16.v v20, ({g})",
+            "vssubu.vx v8, v8, {b0}",
+            "vssubu.vx v10, v10, {b1}",
+            "vssubu.vx v12, v12, {b0}",
+            "vssubu.vx v14, v14, {b1}",
+            "vsll.vi v8, v8, 6",
+            "vsll.vi v10, v10, 6",
+            "vsll.vi v12, v12, 6",
+            "vsll.vi v14, v14, 6",
+            "vmulhu.vv v8, v8, v20",
+            "vmulhu.vv v10, v10, v22",
+            "vmulhu.vv v12, v12, v24",
+            "vmulhu.vv v14, v14, v26",
+            "vminu.vx v8, v8, {max}",
+            "vminu.vx v10, v10, {max}",
+            "vminu.vx v12, v12, {max}",
+            "vminu.vx v14, v14, {max}",
+            "vsseg4e16.v v8, ({d})",
+        ], left = in(reg) left, s = in(reg) s.add(5 * i), d = in(reg) d.add(4 * i),
+           g = in(reg) g.add(4 * i), b0 = in(reg) black[0] as usize,
+           b1 = in(reg) black[1] as usize, max = in(reg) 4095usize)
+    });
+}
+
+/// Histogram bins of monochrome quad luma: `(y * bins) >> 12`.
+pub(super) unsafe fn mono_luma_bins(luma: &[u16], dst: &mut [u16], bins: u16, width: usize) {
+    let (l, d) = (luma.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` samples remain.
+    strips(width, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e16, m2, ta, ma",
+            "vle16.v v2, ({l})",
+            "vwmulu.vx v8, v2, {bins}",
+            "vnsrl.wi v12, v8, 12",
+            "vse16.v v12, ({d})",
+        ], left = in(reg) left, l = in(reg) l.add(i), d = in(reg) d.add(i),
+           bins = in(reg) bins as usize)
+    });
+}
+
+/// Q15 vertical linear interpolation: `a + (((b - a) * f_q15) >> 15)`.
+pub(super) unsafe fn lsc_lerp(a: &[u16], b: &[u16], dst: &mut [u16], f_q15: u16, width: usize) {
+    let (ap, bp, d) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` samples remain.
+    strips(width, |i, left| unsafe {
+        rvv!([
+            "vsetvli {n}, {left}, e16, m2, ta, ma",
+            "vle16.v v2, ({ap})",
+            "vle16.v v4, ({bp})",
+            "vwsubu.vv v8, v4, v2",
+            "vsetvli zero, {n}, e32, m4, ta, ma",
+            "vmul.vx v8, v8, {f}",
+            "vsra.vi v8, v8, 15",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vnsra.wi v12, v8, 0",
+            "vadd.vv v12, v12, v2",
+            "vse16.v v12, ({d})",
+        ], left = in(reg) left, ap = in(reg) ap.add(i), bp = in(reg) bp.add(i),
+           d = in(reg) d.add(i), f = in(reg) f_q15 as usize)
+    });
+}
