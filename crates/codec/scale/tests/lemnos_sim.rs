@@ -57,6 +57,56 @@ fn on_a_dma_buf_job_stream_hardware_output_equals_the_scalar_reference() {
     }
 }
 
+#[test]
+fn zero_copy_dma_buf_pool_skips_all_copies_and_equals_scalar_reference() {
+    if !dma_buf_case("scaler zero-copy") {
+        return;
+    }
+    let sim = start_on(Memory::DmaHeap);
+    let mut hw = Lemnos::open(sim.socket(), CLIENT, FourCc::NV12).expect("open the scaler");
+    assert!(hw.buffers_are_dma_bufs());
+    assert!(hw.buffer_count() >= 2);
+    let zc_pool = hw.zero_copy_pool::<()>().expect("zero-copy pool");
+
+    let (iw, ih, ow, oh) = (64u32, 48u32, 32u32, 24u32);
+    let src_pool = support::pool(1);
+    let ref_in = support::frame(&src_pool, FourCc::NV12, iw, ih, 42);
+    let in_layouts =
+        styx_frame::packed_layouts(FourCc::NV12, iw, ih, None, None).expect("in layouts");
+    let out_layouts =
+        styx_frame::packed_layouts(FourCc::NV12, ow, oh, None, None).expect("out layouts");
+    let fmt = |w, h| {
+        styx_format::MediaFormat::with_defaults(
+            FourCc::NV12,
+            styx_format::Resolution::new(w, h).expect("res"),
+        )
+    };
+    let mut zc_in = zc_pool
+        .acquire_at(0, styx_frame::FrameEntry::new(1, 0, fmt(iw, ih), in_layouts))
+        .expect("acquire buf 0");
+    {
+        let r = ref_in.read().expect("read ref");
+        let mut w = zc_in.write().expect("write zc_in");
+        for p in 0..2 {
+            let sp = r.plane(p).expect("src plane");
+            let dp = w.plane(p).expect("dst plane");
+            let len = sp.data.len();
+            dp.data[..len].copy_from_slice(sp.data);
+        }
+    }
+    let mut zc_out = zc_pool
+        .acquire_at(1, styx_frame::FrameEntry::new(2, 0, fmt(ow, oh), out_layouts))
+        .expect("acquire buf 1");
+    hw.convert(&zc_in, &mut zc_out).expect("zero-copy convert");
+    assert_eq!(support::visible(&zc_out), reference(&ref_in, FourCc::NV12, ow, oh));
+    let stats = hw.stats();
+    assert_eq!(stats.jobs, 1);
+    assert_eq!(stats.staged_bytes, 0);
+    assert_eq!(stats.copied_bytes, 0);
+    assert_eq!(stats.zero_copy_in_jobs, 1);
+    assert_eq!(stats.zero_copy_out_jobs, 1);
+}
+
 fn every_format_and_size(memory: Memory) {
     let sim = start_on(memory);
     let pool = support::pool(4);
