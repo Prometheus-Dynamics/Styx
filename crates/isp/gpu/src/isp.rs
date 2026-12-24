@@ -494,18 +494,22 @@ impl GpuIsp {
                 }
             }
             Target::Ring(i) => {
-                if self.ring.len() <= i || self.ring[i].buffer.size < size {
-                    // Room for the largest image (full-size RGB24) so slots never shrink.
-                    let full = Layout::new(
-                        OutputKind::Rgb24,
-                        self.format.width as usize,
-                        self.format.height as usize,
-                        self.stride_align,
-                    );
-                    let size = size.max(full.size as u64);
-                    let old = (i < self.ring.len()).then(|| self.ring.remove(i));
-                    let s = self.slot(size, Place::Readback, true, 2, old.as_ref())?;
-                    self.ring.insert(i.min(self.ring.len()), s);
+                // Room for the largest image (full-size RGB24) so slots never shrink.
+                let full = Layout::new(
+                    OutputKind::Rgb24,
+                    self.format.width as usize,
+                    self.format.height as usize,
+                    self.stride_align,
+                );
+                let size = size.max(full.size as u64);
+                while self.ring.len() <= i {
+                    let s = self.slot(size, Place::Readback, true, 2, None)?;
+                    self.ring.push(s);
+                }
+                if self.ring[i].buffer.size < size {
+                    let old = self.ring.remove(i);
+                    let s = self.slot(size, Place::Readback, true, 2, Some(&old))?;
+                    self.ring.insert(i, s);
                 }
             }
         }

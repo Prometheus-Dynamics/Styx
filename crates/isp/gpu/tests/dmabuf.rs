@@ -97,3 +97,85 @@ fn dmabuf_raw_is_read_in_place_and_equals_soft() {
     }
     eprintln!("dmabuf: GPU picture from the dma-buf equals soft (2 frames, one import)");
 }
+
+#[test]
+fn dmabuf_export_zero_copy_equals_soft() {
+    if styx_gpu::devices().is_empty() {
+        styx_frame::not_run::not_run(
+            "gpu",
+            "dma-buf export zero-copy equals soft",
+            "no suitable Vulkan device on this host",
+        );
+        return;
+    }
+    let Ok(ctx) = GpuContext::open(DeviceSelect::Auto) else {
+        styx_frame::not_run::not_run(
+            "gpu",
+            "dma-buf export zero-copy equals soft",
+            "the Vulkan device did not open",
+        );
+        return;
+    };
+    if !ctx.info().dmabuf {
+        styx_frame::dma_case::unavailable(
+            "styx-gpu dma-buf export",
+            "VK_EXT_external_memory_dma_buf not supported on this device",
+        );
+        return;
+    }
+    let settings = settings(true, true);
+    let options = || styx_soft::Options {
+        demosaic: Demosaic::Bilinear,
+        yuv: YuvMatrix::Bt709Limited,
+        arithmetic: styx_soft::params::Arithmetic::Auto,
+        stats: None,
+    };
+    let host_pool = picture_pool(RAW, W, H, 1);
+    let host_raw = raw_lease(&host_pool, 1);
+    let mut cpu = SoftIspStage::new(RAW, W, H, &settings, options()).unwrap();
+    let mut gpu = GpuIspStage::with_context(Some(&ctx), RAW, W, H, &settings, options()).unwrap();
+    assert!(gpu.supports_dmabuf_export());
+    gpu.set_stride_align(16);
+
+    let (layout, fd) = gpu
+        .prepare_export_slot(0, FourCc::RGB3, W, H)
+        .expect("prepare export slot 0");
+    let mem = match FdMemory::dmabuf(fd, layout.size, true) {
+        Ok(m) => m,
+        Err(e) => {
+            styx_frame::dma_case::unavailable(
+                "styx-gpu dma-buf export mmap",
+                &format!("exported dma-buf not mappable rw: {e}"),
+            );
+            return;
+        }
+    };
+    let export_pool = FramePool::new(
+        BufferSize::new(layout.size, 0),
+        vec![Box::new(mem) as Box<dyn BufferMemory>],
+    )
+    .expect("export dma-buf pool");
+
+    let mut cpu_out = picture(&picture_pool(FourCc::RGB3, W, H, 1), FourCc::RGB3, W, H, 2);
+    cpu.process(&host_raw, &mut cpu_out, None).unwrap();
+    let want = rgb_bytes(&cpu_out);
+
+    let p = layout.planes[0];
+    let layouts = styx_frame::Layouts::new(&[styx_frame::PlaneLayout::new(
+        p.offset,
+        p.stride,
+        p.stride * p.rows,
+    )])
+    .expect("layout");
+    let fmt = styx_format::MediaFormat::with_defaults(
+        FourCc::RGB3,
+        styx_format::Resolution::new(W, H).expect("res"),
+    );
+    let mut gpu_out = export_pool
+        .acquire_at(0, styx_frame::FrameEntry::new(3, 0, fmt, layouts))
+        .expect("acquire exported dma-buf");
+    gpu.process(&host_raw, &mut gpu_out, None)
+        .expect("zero-copy process into exported dma-buf");
+    assert_eq!(rgb_bytes(&gpu_out), want, "zero-copy export differs from soft");
+    eprintln!("dmabuf: zero-copy GPU export matches soft bit for bit");
+}

@@ -5,7 +5,8 @@
 //! caller acquired. Buffers are sized once per geometry; a frame after warm-up allocates nothing
 //! when the caller reuses its statistics.
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::string::String;
 use std::sync::Arc;
 use std::vec::Vec;
@@ -19,7 +20,8 @@ use styx_soft::{IspError, IspStats, Options, OutputBuffers, RawFormat, Scale, pa
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::input::Input;
-use crate::isp::{GpuIsp, ImportId};
+use crate::isp::{ExportedFrame, GpuIsp, ImportId};
+use crate::layout::{Layout, OutputKind};
 use crate::lease::GpuLease;
 
 /// Why a frame could not go through the stage.
@@ -56,6 +58,9 @@ pub struct GpuIspStage {
     isp: GpuIsp,
     /// Raw dma-bufs imported so far, by (pool buffer index, descriptor): imported once each.
     imports: Vec<((usize, i32), ImportId)>,
+    /// Exported dma-buf ring slots mapped by kernel file identity `(st_dev, st_ino)` for zero-copy
+    /// output matching inside [`Self::process`].
+    exports: Vec<((u64, u64), usize)>,
 }
 
 impl GpuIspStage {
@@ -93,12 +98,154 @@ impl GpuIspStage {
             options,
             isp,
             imports: Vec::new(),
+            exports: Vec::new(),
         })
     }
 
     /// Sets the GPU lease the stage asks before each frame's GPU work (`None` clears it).
     pub fn set_gpu_lease(&mut self, lease: Option<Arc<dyn GpuLease>>) {
         self.isp.set_gpu_lease(lease);
+    }
+
+    /// Whether the underlying Vulkan device supports external dma-buf import and export
+    /// (`VK_EXT_external_memory_dma_buf`).
+    pub fn supports_dmabuf_export(&self) -> bool {
+        self.isp.supports_dmabuf_export()
+    }
+
+    /// Sets the row stride alignment (bytes) used by the GPU output layout.
+    pub fn set_stride_align(&mut self, align: usize) {
+        self.isp.set_stride_align(align);
+    }
+
+    /// Sets the number of exportable dma-buf ring slots kept by the underlying [`GpuIsp`].
+    pub fn set_export_buffers(&mut self, n: usize) {
+        self.isp.set_export_buffers(n);
+    }
+
+    /// Maps an output format and dimensions to the ISP's [`OutputKind`] and [`Scale`].
+    pub fn output_kind_and_scale(
+        &self,
+        code: FourCc,
+        width: u32,
+        height: u32,
+    ) -> Result<(OutputKind, Scale), StageError> {
+        let scale = if width == self.format.width && height == self.format.height {
+            Scale::Full
+        } else if width == self.format.width / 2 && height == self.format.height / 2 {
+            Scale::Half
+        } else {
+            return Err(StageError::OutputFormat(format!("{width}x{height}")));
+        };
+        let kind = match code {
+            FourCc::RGB3 => OutputKind::Rgb24,
+            FourCc::GREY => OutputKind::Luma,
+            FourCc::NV12 => OutputKind::Nv12,
+            FourCc::I420 | FourCc::YU12 => OutputKind::I420,
+            _ => return Err(StageError::OutputFormat(format!("{code:?}"))),
+        };
+        Ok((kind, scale))
+    }
+
+    /// Allocates (or reuses) export ring slot `slot` sized for `(code, width, height)`, records
+    /// its dma-buf identity for zero-copy matching in [`Self::process`], and returns its
+    /// [`Layout`] and a duplicated dma-buf descriptor.
+    pub fn prepare_export_slot(
+        &mut self,
+        slot: usize,
+        code: FourCc,
+        width: u32,
+        height: u32,
+    ) -> Result<(Layout, OwnedFd), StageError> {
+        let (kind, scale) = self.output_kind_and_scale(code, width, height)?;
+        let (layout, fd) = self.isp.prepare_export_slot(slot, scale, kind)?;
+        if let Some(id) = fd_identity(fd.as_fd()) {
+            if let Some((_, existing)) = self.exports.iter_mut().find(|(k, _)| *k == id) {
+                *existing = slot;
+            } else {
+                self.exports.push((id, slot));
+            }
+        }
+        Ok((layout, fd))
+    }
+
+    /// Returns a duplicated dma-buf descriptor for export ring slot `slot`.
+    pub fn export_dmabuf(&self, slot: usize) -> Result<OwnedFd, StageError> {
+        Ok(self.isp.export_dmabuf(slot)?)
+    }
+
+    /// Zero-copy render of `input` straight into export ring slot `slot` without copying through
+    /// host memory. With `stats`, writes frame statistics into it.
+    pub fn process_to_export_slot<M>(
+        &mut self,
+        input: &FrameLease<M>,
+        slot: usize,
+        code: FourCc,
+        width: u32,
+        height: u32,
+        stats: Option<&mut Statistics>,
+    ) -> Result<ExportedFrame, StageError> {
+        let (kind, scale) = self.output_kind_and_scale(code, width, height)?;
+        let found = input.format().code;
+        let res = input.format().resolution;
+        if found != self.code
+            || res.width.get() != self.format.width
+            || res.height.get() != self.format.height
+        {
+            return Err(StageError::InputFormat {
+                expected: self.code,
+                found,
+            });
+        }
+        let dma = self.dmabuf_source(input)?;
+        let read = match dma {
+            Some(_) => None,
+            None => Some(input.read().ok_or(StageError::NotReadable)?),
+        };
+        let (source, stride) = match (&read, dma) {
+            (Some(read), _) => {
+                let plane = read.plane(0).ok_or(StageError::NotReadable)?;
+                (Input::Bytes(plane.data), plane.stride)
+            }
+            (None, Some((id, offset))) => (Input::DmaBuf { id, offset }, input.layouts()[0].stride),
+            (None, None) => return Err(StageError::NotReadable),
+        };
+        self.isp.set_statistics(stats.is_some());
+        let mut exported = self
+            .isp
+            .process_to_export_slot(slot, source, stride, scale, kind)?;
+        if let (Some(stats), Some(got)) = (stats, exported.stats.take()) {
+            got.write_into(stats);
+            self.isp.recycle_stats(got);
+        }
+        Ok(exported)
+    }
+
+    fn export_slot_for<N>(&self, output: &FrameLease<N>, kind: OutputKind, scale: Scale) -> Option<usize> {
+        if !self.isp.supports_dmabuf_export()
+            || self.exports.is_empty()
+            || output.memory_kind() != MemoryKind::Dmabuf
+        {
+            return None;
+        }
+        let memory = output.memory();
+        if memory.fd_offset() != 0 {
+            return None;
+        }
+        let fd = memory.fd()?;
+        let id = fd_identity(fd)?;
+        let &(_, slot) = self.exports.iter().find(|(k, _)| *k == id)?;
+        let expected = self.isp.layout(kind, scale).ok()?;
+        let layouts = output.layouts();
+        if layouts.len() != expected.kind.planes() {
+            return None;
+        }
+        for (l, p) in layouts.iter().zip(expected.used()) {
+            if l.offset != p.offset || l.stride != p.stride || l.len < p.stride * p.rows {
+                return None;
+            }
+        }
+        Some(slot)
     }
 
     /// The raw frame's source: a dma-buf imported once (zero-copy) or `None` for bytes the CPU
@@ -171,13 +318,32 @@ impl GpuIspStage {
 
         let code = output.format().code;
         let out_res = output.format().resolution;
-        let scale = if out_res.width.get() == self.format.width {
-            Scale::Full
-        } else if out_res.width.get() == self.format.width / 2 {
-            Scale::Half
-        } else {
-            return Err(StageError::OutputFormat(format!("{out_res:?}")));
-        };
+        let (kind, scale) = self.output_kind_and_scale(code, out_res.width.get(), out_res.height.get())?;
+
+        // Zero-copy fast path: if `output` is one of this stage's exported dma-buf ring slots,
+        // render directly into it without touching `host_out` or copying bytes.
+        if let Some(slot) = self.export_slot_for(output, kind, scale) {
+            let (source, stride) = match (&read, dma) {
+                (Some(read), _) => {
+                    let plane = read.plane(0).ok_or(StageError::NotReadable)?;
+                    (Input::Bytes(plane.data), plane.stride)
+                }
+                (None, Some((id, offset))) => {
+                    (Input::DmaBuf { id, offset }, input.layouts()[0].stride)
+                }
+                (None, None) => return Err(StageError::NotReadable),
+            };
+            self.isp.set_statistics(stats.is_some());
+            let exported = self
+                .isp
+                .process_to_export_slot(slot, source, stride, scale, kind)?;
+            if let (Some(stats), Some(got)) = (stats, exported.stats) {
+                got.write_into(stats);
+                self.isp.recycle_stats(got);
+            }
+            return Ok(());
+        }
+
         let layouts = *output.layouts();
         let mut write = output.write().ok_or(StageError::NotWritable)?;
         let mut planes = split_planes(write.bytes(), &layouts)?;
@@ -270,4 +436,11 @@ fn split_planes<'a>(
 fn take_plane<'a>(planes: &mut [(&'a mut [u8], usize)], index: usize) -> (&'a mut [u8], usize) {
     let (data, stride) = &mut planes[index];
     (std::mem::take(data), *stride)
+}
+
+/// Kernel `(st_dev, st_ino)` identity for matching duplicated dma-buf descriptors.
+fn fd_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    let dup = fd.try_clone_to_owned().ok()?;
+    let meta = std::fs::File::from(dup).metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
 }

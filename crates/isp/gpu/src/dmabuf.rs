@@ -8,10 +8,70 @@ use styx_soft::Scale;
 use crate::error::GpuError;
 use crate::input::Input;
 use crate::isp::{ExportedFrame, GpuIsp, ImportId, Imported, Region, Target};
-use crate::layout::OutputKind;
+use crate::layout::{Layout, OutputKind};
 use crate::memory::Buffer;
 
 impl GpuIsp {
+    /// Whether this device supports external dma-buf import and export
+    /// (`VK_EXT_external_memory_dma_buf`).
+    pub fn supports_dmabuf_export(&self) -> bool {
+        self.ctx.external_fd.is_some()
+    }
+
+    /// Ensure export ring slot `slot` exists, is sized for `(kind, scale)`, and return its
+    /// [`Layout`] and a duplicated dma-buf descriptor.
+    pub fn prepare_export_slot(
+        &mut self,
+        slot: usize,
+        scale: Scale,
+        kind: OutputKind,
+    ) -> Result<(Layout, OwnedFd), GpuError> {
+        if self.ctx.external_fd.is_none() {
+            return Err(GpuError::Unsupported("dma-buf export".into()));
+        }
+        let layout = self.layout(kind, scale)?;
+        if slot >= self.ring_len {
+            self.ring_len = slot + 1;
+        }
+        self.ensure_slot(Target::Ring(slot), layout.size)?;
+        let fd = self.export_dmabuf(slot)?;
+        Ok((layout, fd))
+    }
+
+    /// Process one frame into export ring slot `slot` and leave it there without copying to host
+    /// memory: [`Self::export_dmabuf`] hands it to other devices or processes, [`Self::exported`]
+    /// reads it on the CPU.
+    pub fn process_to_export_slot(
+        &mut self,
+        slot: usize,
+        input: Input<'_>,
+        stride: usize,
+        scale: Scale,
+        kind: OutputKind,
+    ) -> Result<ExportedFrame, GpuError> {
+        if self.ctx.external_fd.is_none() {
+            return Err(GpuError::Unsupported("dma-buf export".into()));
+        }
+        let layout = self.layout(kind, scale)?;
+        if slot >= self.ring_len {
+            self.ring_len = slot + 1;
+        }
+        self.ensure_slot(Target::Ring(slot), layout.size)?;
+        let stats = self.run(
+            input,
+            stride,
+            scale,
+            &layout,
+            Target::Ring(slot),
+            Region::Frame,
+        )?;
+        Ok(ExportedFrame {
+            slot,
+            layout,
+            stats,
+        })
+    }
+
     /// Process one frame into the next buffer of the export ring and leave it there:
     /// [`Self::export_dmabuf`] hands it to other devices or processes, [`Self::exported`]
     /// reads it on the CPU.
@@ -22,26 +82,10 @@ impl GpuIsp {
         scale: Scale,
         kind: OutputKind,
     ) -> Result<ExportedFrame, GpuError> {
-        if self.ctx.external_fd.is_none() {
-            return Err(GpuError::Unsupported("dma-buf export".into()));
-        }
-        let layout = self.layout(kind, scale)?;
         let slot = self.ring_next;
-        self.ensure_slot(Target::Ring(slot), layout.size)?;
-        let stats = self.run(
-            input,
-            stride,
-            scale,
-            &layout,
-            Target::Ring(slot),
-            Region::Frame,
-        )?;
+        let frame = self.process_to_export_slot(slot, input, stride, scale, kind)?;
         self.ring_next = (slot + 1) % self.ring_len;
-        Ok(ExportedFrame {
-            slot,
-            layout,
-            stats,
-        })
+        Ok(frame)
     }
 
     /// A dma-buf of export ring slot `slot` (a new file each call).

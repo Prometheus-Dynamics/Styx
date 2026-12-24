@@ -828,6 +828,14 @@ pub(super) fn change_outputs(
     ))
 }
 
+/// An output's zero-copy GPU DMA-BUF export slot range inside `GpuIsp`'s ring.
+#[cfg(feature = "gpu-isp")]
+#[derive(Clone, Copy)]
+struct GpuDmabufOut {
+    base_slot: usize,
+    count: usize,
+}
+
 /// One published output: its pool (the back end's buffers, then the soft ISP's), its producer,
 /// and the back-end leases held while their frames are out.
 struct Out {
@@ -837,6 +845,8 @@ struct Out {
     pool: FramePool<()>,
     be: usize,
     soft: usize,
+    #[cfg(feature = "gpu-isp")]
+    gpu_dmabuf: Option<GpuDmabufOut>,
     shadow: Vec<Option<FrameLease<()>>>,
     producer: Producer<()>,
     /// The producer's readers cut off for the reserve, as the status last carried it.
@@ -1310,6 +1320,56 @@ fn soft_buffer(len: usize) -> Result<Box<dyn BufferMemory>, String> {
         .map_err(|e| format!("isp: soft buffer: {e}"))
 }
 
+#[cfg(feature = "gpu-isp")]
+#[allow(clippy::too_many_arguments)]
+fn try_gpu_dmabuf_buffers(
+    gpu: &mut styx_gpu::GpuIspStage,
+    base_slot: usize,
+    count: usize,
+    code: styx_format::FourCc,
+    width: u32,
+    height: u32,
+    expected: &Layouts,
+    span: usize,
+) -> Result<Vec<Box<dyn BufferMemory>>, String> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let (gpu_layout, fd) = gpu
+            .prepare_export_slot(base_slot + i, code, width, height)
+            .map_err(|e| e.to_string())?;
+        if expected.len() != gpu_layout.kind.planes() {
+            return Err(format!(
+                "plane count mismatch (pool {}, gpu {})",
+                expected.len(),
+                gpu_layout.kind.planes()
+            ));
+        }
+        for (l, p) in expected.iter().zip(gpu_layout.used()) {
+            if l.offset != p.offset || l.stride != p.stride || l.len < p.stride * p.rows {
+                return Err(format!(
+                    "plane layout mismatch (pool offset={} stride={} len={}, gpu offset={} stride={} size={})",
+                    l.offset,
+                    l.stride,
+                    l.len,
+                    p.offset,
+                    p.stride,
+                    p.stride * p.rows
+                ));
+            }
+        }
+        if gpu_layout.size > span {
+            return Err(format!(
+                "gpu layout size {} exceeds pool span {span}",
+                gpu_layout.size
+            ));
+        }
+        let mem = FdMemory::dmabuf(fd, span, true)
+            .map_err(|e| format!("mmap exported dma-buf slot {}: {e}", base_slot + i))?;
+        out.push(Box::new(mem) as Box<dyn BufferMemory>);
+    }
+    Ok(out)
+}
+
 /// Output `k`'s turned pictures: the turned format and layouts, and [`SOFT_BUFFERS`] buffers of
 /// their size.
 fn turn_for(k: usize, output: &Output, rotation: Rotation) -> Result<Turn, String> {
@@ -1385,18 +1445,37 @@ impl SoftStage {
         input: &FrameLease<M>,
         output: &mut FrameLease<N>,
         stats: Option<&mut styx_aaa::Statistics>,
+        #[cfg(feature = "gpu-isp")] gpu_export_slot: Option<usize>,
     ) -> Result<(), SoftProcessError> {
         match self {
             Self::Cpu(stage) => stage
                 .process(input, output, stats)
                 .map_err(|e| SoftProcessError::Fatal(e.to_string())),
             #[cfg(feature = "gpu-isp")]
-            Self::Gpu(stage) => stage.process(input, output, stats).map_err(|e| match e {
-                styx_gpu::StageError::Gpu(styx_gpu::GpuError::LeaseDenied(why)) => {
-                    SoftProcessError::LeaseDenied(format!("gpu-isp lease denied: {why}"))
-                }
-                other => SoftProcessError::GpuFailed(other.to_string()),
-            }),
+            Self::Gpu(stage) => {
+                let res = match gpu_export_slot {
+                    Some(slot) => {
+                        let fmt = output.format();
+                        stage
+                            .process_to_export_slot(
+                                input,
+                                slot,
+                                fmt.code,
+                                fmt.resolution.width.get(),
+                                fmt.resolution.height.get(),
+                                stats,
+                            )
+                            .map(|_| ())
+                    }
+                    None => stage.process(input, output, stats),
+                };
+                res.map_err(|e| match e {
+                    styx_gpu::StageError::Gpu(styx_gpu::GpuError::LeaseDenied(why)) => {
+                        SoftProcessError::LeaseDenied(format!("gpu-isp lease denied: {why}"))
+                    }
+                    other => SoftProcessError::GpuFailed(other.to_string()),
+                })
+            }
         }
     }
 }
@@ -1869,6 +1948,41 @@ impl Stage {
             let soft = if self.soft.is_some() { SOFT_BUFFERS } else { 0 };
             #[cfg(not(feature = "soft"))]
             let soft = 0usize;
+            #[cfg(feature = "gpu-isp")]
+            let gpu_dmabuf = if soft > 0
+                && let Some(SoftStage::Gpu(gpu)) = self.soft.as_mut()
+                && gpu.supports_dmabuf_export()
+            {
+                let base_slot = k * SOFT_BUFFERS;
+                gpu.set_stride_align(STRIDE_ALIGN as usize);
+                gpu.set_export_buffers((outputs.len() * SOFT_BUFFERS).max(SOFT_BUFFERS));
+                let w = output.media.resolution.width.get();
+                let h = output.media.resolution.height.get();
+                match try_gpu_dmabuf_buffers(gpu, base_slot, soft, output.media.code, w, h, &layouts, span) {
+                    Ok(dmabufs) => {
+                        memories.extend(dmabufs);
+                        Some(GpuDmabufOut {
+                            base_slot,
+                            count: soft,
+                        })
+                    }
+                    Err(why) => {
+                        eprintln!(
+                            "styx-service: gpu-isp output {k} dma-buf export unavailable ({why}); falling back to sealed memfd"
+                        );
+                        for _ in 0..soft {
+                            memories.push(soft_buffer(span)?);
+                        }
+                        None
+                    }
+                }
+            } else {
+                for _ in 0..soft {
+                    memories.push(soft_buffer(span)?);
+                }
+                None
+            };
+            #[cfg(not(feature = "gpu-isp"))]
             for _ in 0..soft {
                 memories.push(soft_buffer(span)?);
             }
@@ -1891,6 +2005,8 @@ impl Stage {
                 pool,
                 be,
                 soft,
+                #[cfg(feature = "gpu-isp")]
+                gpu_dmabuf,
                 shadow: (0..be).map(|_| None).collect(),
                 producer,
                 cuts_shown: 0,
@@ -2491,7 +2607,18 @@ impl Stage {
             };
             let gather = if counted { None } else { stats.as_deref_mut() };
             let gathering = gather.is_some();
-            match stage.process::<FrameMetadata, ()>(raw, &mut lease, gather) {
+            #[cfg(feature = "gpu-isp")]
+            let gpu_export_slot = out
+                .gpu_dmabuf
+                .filter(|g| index >= out.be && index - out.be < g.count)
+                .map(|g| g.base_slot + (index - out.be));
+            match stage.process::<FrameMetadata, ()>(
+                raw,
+                &mut lease,
+                gather,
+                #[cfg(feature = "gpu-isp")]
+                gpu_export_slot,
+            ) {
                 Ok(()) => {}
                 Err(SoftProcessError::Fatal(e)) => {
                     // The reason is shown; the frame is not published.
@@ -2539,8 +2666,13 @@ impl Stage {
                             self.reason.push_str("); fell back to soft ISP");
                             self.reason_at_ns = styx_socket::clock_ns();
                             let gather = if counted { None } else { stats.as_deref_mut() };
-                            if let Err(SoftProcessError::Fatal(e)) =
-                                stage.process::<FrameMetadata, ()>(raw, &mut lease, gather)
+                            if let Err(SoftProcessError::Fatal(e)) = stage
+                                .process::<FrameMetadata, ()>(
+                                    raw,
+                                    &mut lease,
+                                    gather,
+                                    None,
+                                )
                             {
                                 drop(lease);
                                 self.reason.clear();
