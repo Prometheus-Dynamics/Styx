@@ -55,7 +55,7 @@ styx-h264 = { path = "../../codec/h264", optional = true }
 styx-jpeg = { path = "../../codec/jpeg", optional = true }
 
 [features]
-default = ["v4l2", "libcamera", "pisp", "soft", "simd", "aaa"]
+default = ["v4l2", "libcamera", "pisp", "soft", "simd", "aaa", "multicall"]
 v4l2 = ["dep:styx-v4l2", "styx-select/v4l2"]
 libcamera = ["dep:styx-libcamera", "styx-select/libcamera"]
 pisp = ["dep:styx-pisp", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
@@ -81,6 +81,9 @@ preview = ["dep:styx-preview"]
 # Optional Lemnos `codec.block/1` hardware encoder discovery (`a733-video`, `rkvenc`) with
 # transparent software `styx-h264` / `styx-jpeg` fallback.
 codec-block = ["dep:styx-block", "dep:styx-h264", "dep:styx-jpeg"]
+# `argv[0]` multicall dispatch: when invoked with basename `styx-record`, runs `styx_record::cli::run`
+# (without pulling `mcap-lz4` unless `styx-record/mcap-lz4` is also enabled).
+multicall = ["dep:styx-record"]
 
 [dev-dependencies]
 lemnos-core = { workspace = true, features = ["std"] }

@@ -20,6 +20,9 @@ mod known_frames;
 mod manual_hold;
 #[path = "mode.rs"]
 mod mode;
+#[cfg(all(unix, feature = "multicall"))]
+#[path = "multicall.rs"]
+mod multicall;
 #[cfg(feature = "preview")]
 #[path = "preview.rs"]
 mod preview;
