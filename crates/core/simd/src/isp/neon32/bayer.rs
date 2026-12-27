@@ -697,11 +697,11 @@ pub(super) unsafe fn widen_u8_hi(src: &[u8], dst: &mut [u8], steps: usize) {
     // SAFETY: per the module; each step reads 16 bytes and writes 32 bytes.
     unsafe {
         neon!([
-            "vmov.i8 q1, #0",
+            "vmov.i8 q0, #0",
         ], [
-            "vld1.8 {{d0, d1}}, [{s}]!",
-            "vst2.8 {{d2, d0}}, [{d}]!",
-            "vst2.8 {{d3, d1}}, [{d}]!",
+            "vld1.8 {{d2, d3}}, [{s}]!",
+            "vst2.8 {{d0, d2}}, [{d}]!",
+            "vst2.8 {{d1, d3}}, [{d}]!",
         ], [],
         s = inout(reg) src.as_ptr() => _,
         d = inout(reg) dst.as_mut_ptr() => _,
