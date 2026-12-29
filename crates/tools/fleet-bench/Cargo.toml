@@ -13,10 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 styx-block = { path = "../../codec/block" }
+styx-codec-api = { path = "../../codec/codec-api" }
 styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
 styx-gpu = { path = "../../isp/gpu", features = ["vulkan"] }
 styx-h264 = { path = "../../codec/h264" }
 styx-jpeg = { path = "../../codec/jpeg" }
+styx-lemnos = { path = "../../core/lemnos" }
+styx-scale = { path = "../../codec/scale" }
 styx-simd = { path = "../../core/simd" }
 styx-soft = { path = "../../isp/soft" }
 

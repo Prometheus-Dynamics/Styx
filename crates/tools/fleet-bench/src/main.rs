@@ -10,10 +10,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use styx_block::{discover_socket, select_encoder};
+use styx_block::{
+    HwBlockKind, LiveSession, V4l2JpegEncoder, a733_ve, discover_socket, select_encoder, v4l2_jpeg,
+};
+use styx_codec_api::Converter;
+use styx_format::{FourCc, MediaFormat, Resolution};
+use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
 use styx_gpu::{DeviceSelect, GpuContext, GpuIsp};
 use styx_h264::{StyxH264, StyxH264Input};
 use styx_jpeg::{JpegEncoder, PlanarInput};
+use styx_scale::{Lemnos as LemnosScaler, LemnosConvert};
 use styx_simd::SimdPolicy;
 use styx_soft::params::{Demosaic, IspParams, StatsConfig, ToneCurve, WhiteBalance, YuvMatrix};
 use styx_soft::{CfaPattern, OutputBuffers, RawFormat, RawPacking, Scale, SoftIsp};
@@ -729,8 +735,583 @@ fn bench_h264_cpu(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Ar
     );
 }
 
-fn probe_hw_codec(args: &Args) {
-    match discover_socket(&args.lemnos_socket) {
+fn bench_hw_jpeg(args: &Args, y640: &[u8], uv640: &[u8], y1280: &[u8], uv1280: &[u8]) {
+    let nodes = v4l2_jpeg::discover_nodes();
+    if nodes.is_empty() {
+        println!("HWCODEC_BENCH name=jpeg_hw_v4l2 status=skip reason=\"no V4L2 M2M JPEG encoder node\"");
+        return;
+    }
+    let mut enc = match V4l2JpegEncoder::open_discovered(75) {
+        Ok(e) => e,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=jpeg_hw_v4l2 status=error reason=\"{err}\"");
+            return;
+        }
+    };
+    let node_info = format!(
+        "dev={},driver={},card={},mplane={}",
+        enc.node().path.display(),
+        enc.node().driver,
+        enc.node().card,
+        enc.node().multiplanar
+    );
+    let mut out = Vec::with_capacity(1280 * 800);
+    for (name, w, h, y, uv) in [
+        ("jpeg_hw_v4l2_640x480", 640usize, 480usize, y640, uv640),
+        ("jpeg_hw_v4l2_1280x800", 1280usize, 800usize, y1280, uv1280),
+    ] {
+        if let Err(err) = enc.encode_nv12(y, uv, w, h, w, w, &mut out) {
+            println!(
+                "HWCODEC_BENCH name={name} res={w}x{h} status=error extra={node_info} reason=\"{err}\""
+            );
+            continue;
+        }
+        let valid = v4l2_jpeg::validate_jpeg_frame(&out).is_ok();
+        let mut ok = valid;
+        for _ in 0..args.warmup {
+            if let Err(err) = enc.encode_nv12(y, uv, w, h, w, w, &mut out) {
+                println!(
+                    "HWCODEC_BENCH name={name} res={w}x{h} status=error extra={node_info} reason=\"{err}\""
+                );
+                ok = false;
+                break;
+            }
+        }
+        if !ok && !valid {
+            // Still benchmark or report bad marker explicitly.
+            print_row(
+                name,
+                "hw_v4l2_jpeg",
+                &format!("{w}x{h}"),
+                0,
+                &Stats {
+                    median_ms: 0.0,
+                    p95_ms: 0.0,
+                    min_ms: 0.0,
+                    fps: 0.0,
+                },
+                &format!("out_kb={:.1},{node_info}", out.len() as f64 / 1024.0),
+                "BAD_JPEG",
+            );
+            continue;
+        }
+        if !ok {
+            continue;
+        }
+        let mut times = Vec::with_capacity(args.iters);
+        let mut failed = false;
+        for _ in 0..args.iters {
+            let t0 = Instant::now();
+            if let Err(err) = enc.encode_nv12(y, uv, w, h, w, w, &mut out) {
+                println!(
+                    "HWCODEC_BENCH name={name} res={w}x{h} status=error extra={node_info} reason=\"{err}\""
+                );
+                failed = true;
+                break;
+            }
+            times.push(t0.elapsed());
+        }
+        if failed || times.is_empty() {
+            continue;
+        }
+        let valid_final = v4l2_jpeg::validate_jpeg_frame(&out).is_ok();
+        let st = summarize(&mut times);
+        print_row(
+            name,
+            "hw_v4l2_jpeg",
+            &format!("{w}x{h}"),
+            times.len(),
+            &st,
+            &format!("out_kb={:.1},q=75,{node_info}", out.len() as f64 / 1024.0),
+            if valid_final { "jfif_ok" } else { "BAD_JPEG" },
+        );
+    }
+}
+
+fn bench_hw_a733_h264(
+    args: &Args,
+    blocks: &[styx_block::CodecBlockInfo],
+    y640: &[u8],
+    uv640: &[u8],
+    y1280: &[u8],
+    uv1280: &[u8],
+) {
+    let Some(info) = blocks
+        .iter()
+        .find(|b| b.kind == HwBlockKind::A733Video && b.job_stream.is_some())
+    else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_a733_ve2 status=skip reason=\"no a733-video codec.block/1 with job_stream\""
+        );
+        return;
+    };
+    let client = match styx_lemnos::Client::connect_within(
+        &args.lemnos_socket,
+        "styx-fleet-bench-a733",
+        Duration::from_millis(500),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=h264_hw_a733_ve2 status=error reason=\"connect: {err}\"");
+            return;
+        }
+    };
+    let devices = match client.list() {
+        Ok(d) => d,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=h264_hw_a733_ve2 status=error reason=\"list: {err}\"");
+            return;
+        }
+    };
+    let Some(entry) = devices
+        .iter()
+        .find(|d| d.index == info.index && d.name == info.name)
+    else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_a733_ve2 status=error reason=\"device {} disappeared\"",
+            info.name
+        );
+        return;
+    };
+    let mut session = match LiveSession::open(&client, entry, Duration::from_millis(1000)) {
+        Ok(s) => s,
+        Err(err) => {
+            println!(
+                "HWCODEC_BENCH name=h264_hw_a733_ve2 status=error reason=\"open session: {err}\""
+            );
+            return;
+        }
+    };
+
+    for (name, w, h, y, uv) in [
+        ("h264_hw_a733_640x480", 640u32, 480u32, y640, uv640),
+        ("h264_hw_a733_1280x800", 1280u32, 800u32, y1280, uv1280),
+    ] {
+        let first = match a733_ve::encode_live_idr(
+            &mut session,
+            y,
+            uv,
+            w,
+            h,
+            w as usize,
+            w as usize,
+            28,
+            500,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                println!(
+                    "HWCODEC_BENCH name={name} res={w}x{h} status=error reason=\"{err}\""
+                );
+                continue;
+            }
+        };
+        let mut last = first;
+        let mut failed = false;
+        for _ in 0..args.warmup {
+            match a733_ve::encode_live_idr(
+                &mut session,
+                y,
+                uv,
+                w,
+                h,
+                w as usize,
+                w as usize,
+                28,
+                500,
+            ) {
+                Ok(r) => last = r,
+                Err(err) => {
+                    println!(
+                        "HWCODEC_BENCH name={name} res={w}x{h} status=error reason=\"warmup: {err}\""
+                    );
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            continue;
+        }
+        let mut times = Vec::with_capacity(args.iters);
+        for _ in 0..args.iters {
+            let t0 = Instant::now();
+            match a733_ve::encode_live_idr(
+                &mut session,
+                y,
+                uv,
+                w,
+                h,
+                w as usize,
+                w as usize,
+                28,
+                500,
+            ) {
+                Ok(r) => {
+                    times.push(t0.elapsed());
+                    last = r;
+                }
+                Err(err) => {
+                    println!(
+                        "HWCODEC_BENCH name={name} res={w}x{h} status=error reason=\"{err}\""
+                    );
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || times.is_empty() {
+            continue;
+        }
+        let valid = last.annexb.len() >= 4 && last.annexb[..4] == [0, 0, 0, 1];
+        let st = summarize(&mut times);
+        let extra = format!(
+            "dev={},irq=0x{:x},avc=0x{:x},vle_bits={},out_kb={:.1}",
+            info.name,
+            last.irq_status,
+            last.avc_status,
+            last.vle_length_bits,
+            last.annexb.len() as f64 / 1024.0
+        );
+        print_row(
+            name,
+            "hw_a733_ve2",
+            &format!("{w}x{h}"),
+            times.len(),
+            &st,
+            &extra,
+            if valid { "annexb_ok" } else { "BAD_H264" },
+        );
+    }
+}
+
+fn fill_nv12_lease(lease: &mut styx_frame::FrameLease<()>, y: &[u8], uv: &[u8], w: usize, h: usize) {
+    if let Some(mut wr) = lease.write() {
+        if let Some(p0) = wr.plane(0) {
+            for r in 0..h {
+                let d = r * p0.stride;
+                p0.data[d..d + w].copy_from_slice(&y[r * w..r * w + w]);
+            }
+        }
+        if let Some(p1) = wr.plane(1) {
+            for r in 0..h / 2 {
+                let d = r * p1.stride;
+                p1.data[d..d + w].copy_from_slice(&uv[r * w..r * w + w]);
+            }
+        }
+    }
+}
+
+fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
+    let (sw, sh, dw, dh) = (1280u32, 800u32, 640u32, 480u32);
+    let in_layouts = packed_layouts(FourCc::NV12, sw, sh, None, None).expect("in layouts");
+    let out_layouts = packed_layouts(FourCc::NV12, dw, dh, None, None).expect("out layouts");
+    let in_fmt = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(sw, sh).expect("res"));
+    let out_fmt = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(dw, dh).expect("res"));
+
+    // 1. image.scaler/1 (1280x800 -> 640x480 NV12): host staging vs zero-copy DMA-BUF.
+    match LemnosScaler::open(&args.lemnos_socket, "styx-fleet-bench-scaler", FourCc::NV12) {
+        Ok(mut scaler) => {
+            let dev = format!("dev={},driver={}", scaler.device_name(), scaler.device_driver());
+            let span = in_layouts.span().expect("in span");
+            let host_pool: FramePool<()> =
+                FramePool::host(2, BufferSize::new(span, 0)).expect("host pool");
+            let mut h_in = host_pool
+                .acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layouts))
+                .expect("h_in");
+            fill_nv12_lease(&mut h_in, y1280, uv1280, sw as usize, sh as usize);
+            let mut h_out = host_pool
+                .acquire_at(1, FrameEntry::new(2, 0, out_fmt, out_layouts))
+                .expect("h_out");
+
+            // Host-staged path.
+            let before = scaler.stats();
+            let mut ok = true;
+            for _ in 0..args.warmup {
+                if let Err(err) = scaler.convert(&h_in, &mut h_out) {
+                    println!(
+                        "HWCODEC_BENCH name=scale_lemnos_staged status=error extra={dev} reason=\"{err}\""
+                    );
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut times = Vec::with_capacity(args.iters);
+                for _ in 0..args.iters {
+                    let t0 = Instant::now();
+                    if let Err(err) = scaler.convert(&h_in, &mut h_out) {
+                        println!(
+                            "HWCODEC_BENCH name=scale_lemnos_staged status=error extra={dev} reason=\"{err}\""
+                        );
+                        ok = false;
+                        break;
+                    }
+                    times.push(t0.elapsed());
+                }
+                if ok && !times.is_empty() {
+                    let after = scaler.stats();
+                    let st = summarize(&mut times);
+                    let extra = format!(
+                        "{dev},staged_b={},copied_b={}",
+                        after.staged_bytes - before.staged_bytes,
+                        after.copied_bytes - before.copied_bytes
+                    );
+                    print_row(
+                        "scale_lemnos_nv12_staged",
+                        "hw_scaler_staged",
+                        "1280x800->640x480",
+                        times.len(),
+                        &st,
+                        &extra,
+                        "ok",
+                    );
+                }
+            }
+
+            // Zero-copy DMA-BUF path.
+            if scaler.buffers_are_dma_bufs() {
+                match scaler.zero_copy_pool::<()>() {
+                    Ok(zc_pool) => {
+                        match (
+                            zc_pool.acquire_at(0, FrameEntry::new(10, 0, in_fmt, in_layouts)),
+                            zc_pool.acquire_at(1, FrameEntry::new(11, 0, out_fmt, out_layouts)),
+                        ) {
+                            (Ok(mut z_in), Ok(mut z_out)) => {
+                                fill_nv12_lease(&mut z_in, y1280, uv1280, sw as usize, sh as usize);
+                                let before = scaler.stats();
+                                let mut ok = true;
+                                for _ in 0..args.warmup {
+                                    if let Err(err) = scaler.convert(&z_in, &mut z_out) {
+                                        println!(
+                                            "HWCODEC_BENCH name=scale_lemnos_zc status=error extra={dev} reason=\"{err}\""
+                                        );
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    let mut times = Vec::with_capacity(args.iters);
+                                    for _ in 0..args.iters {
+                                        let t0 = Instant::now();
+                                        if let Err(err) = scaler.convert(&z_in, &mut z_out) {
+                                            println!(
+                                                "HWCODEC_BENCH name=scale_lemnos_zc status=error extra={dev} reason=\"{err}\""
+                                            );
+                                            ok = false;
+                                            break;
+                                        }
+                                        times.push(t0.elapsed());
+                                    }
+                                    if ok && !times.is_empty() {
+                                        let after = scaler.stats();
+                                        let st = summarize(&mut times);
+                                        let extra = format!(
+                                            "{dev},staged_b={},copied_b={},zc_in={},zc_out={}",
+                                            after.staged_bytes - before.staged_bytes,
+                                            after.copied_bytes - before.copied_bytes,
+                                            after.zero_copy_in_jobs - before.zero_copy_in_jobs,
+                                            after.zero_copy_out_jobs - before.zero_copy_out_jobs
+                                        );
+                                        print_row(
+                                            "scale_lemnos_nv12_zc",
+                                            "hw_scaler_dmabuf",
+                                            "1280x800->640x480",
+                                            times.len(),
+                                            &st,
+                                            &extra,
+                                            if after.staged_bytes == before.staged_bytes
+                                                && after.copied_bytes == before.copied_bytes
+                                            {
+                                                "zero_copy_ok"
+                                            } else {
+                                                "STAGED"
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            _ => println!(
+                                "HWCODEC_BENCH name=scale_lemnos_zc status=skip extra={dev} reason=\"stream buffers too small for 1280x800\""
+                            ),
+                        }
+                    }
+                    Err(err) => println!(
+                        "HWCODEC_BENCH name=scale_lemnos_zc status=skip extra={dev} reason=\"zero_copy_pool: {err}\""
+                    ),
+                }
+            } else {
+                println!(
+                    "HWCODEC_BENCH name=scale_lemnos_zc status=skip extra={dev} reason=\"job stream buffers are not DMA-BUFs\""
+                );
+            }
+        }
+        Err(err) => {
+            println!("HWCODEC_BENCH name=scale_lemnos_nv12 status=skip reason=\"{err}\"");
+        }
+    }
+
+    // 2. image.convert/1 (1280x800): probe common format pairs (RGA2/RGA3/GSDMA).
+    let pairs = [
+        (FourCc::NV12, FourCc::XR24),
+        (FourCc::NV12, FourCc::XB24),
+        (FourCc::NV12, FourCc::RG24),
+        (FourCc::NV12, FourCc::BG24),
+        (FourCc::NV12, FourCc::RGBA),
+        (FourCc::NV12, FourCc::BGRA),
+    ];
+    let mut opened_conv = None;
+    for (src_cc, dst_cc) in pairs {
+        if let Ok(c) =
+            LemnosConvert::open(&args.lemnos_socket, "styx-fleet-bench-convert", src_cc, dst_cc)
+        {
+            opened_conv = Some((c, src_cc, dst_cc));
+            break;
+        }
+    }
+    let Some((mut conv, src_cc, dst_cc)) = opened_conv else {
+        println!(
+            "HWCODEC_BENCH name=convert_lemnos status=skip reason=\"no image.convert/1 device supporting NV12->RGB/BGR\""
+        );
+        return;
+    };
+    let dev = format!(
+        "dev={},driver={},pair={src_cc}->{dst_cc}",
+        conv.device_name(),
+        conv.device_driver()
+    );
+    let (Ok(c_in_layouts), Ok(c_out_layouts)) = (
+        packed_layouts(src_cc, sw, sh, None, None),
+        packed_layouts(dst_cc, sw, sh, None, None),
+    ) else {
+        println!(
+            "HWCODEC_BENCH name=convert_lemnos status=skip extra={dev} reason=\"unsupported layout\""
+        );
+        return;
+    };
+    let c_in_fmt = MediaFormat::with_defaults(src_cc, Resolution::new(sw, sh).expect("res"));
+    let c_out_fmt = MediaFormat::with_defaults(dst_cc, Resolution::new(sw, sh).expect("res"));
+    let span = c_in_layouts
+        .span()
+        .unwrap_or(0)
+        .max(c_out_layouts.span().unwrap_or(0));
+    let host_pool: FramePool<()> = FramePool::host(2, BufferSize::new(span, 0)).expect("pool");
+    let mut h_in = host_pool
+        .acquire_at(0, FrameEntry::new(1, 0, c_in_fmt, c_in_layouts))
+        .expect("h_in");
+    fill_nv12_lease(&mut h_in, y1280, uv1280, sw as usize, sh as usize);
+    let mut h_out = host_pool
+        .acquire_at(1, FrameEntry::new(2, 0, c_out_fmt, c_out_layouts))
+        .expect("h_out");
+
+    // Staged.
+    let before = conv.stats();
+    let mut ok = true;
+    for _ in 0..args.warmup {
+        if let Err(err) = conv.convert(&h_in, &mut h_out) {
+            println!(
+                "HWCODEC_BENCH name=convert_lemnos_staged status=error extra={dev} reason=\"{err}\""
+            );
+            ok = false;
+            break;
+        }
+    }
+    if ok {
+        let mut times = Vec::with_capacity(args.iters);
+        for _ in 0..args.iters {
+            let t0 = Instant::now();
+            if let Err(err) = conv.convert(&h_in, &mut h_out) {
+                println!(
+                    "HWCODEC_BENCH name=convert_lemnos_staged status=error extra={dev} reason=\"{err}\""
+                );
+                ok = false;
+                break;
+            }
+            times.push(t0.elapsed());
+        }
+        if ok && !times.is_empty() {
+            let after = conv.stats();
+            let st = summarize(&mut times);
+            print_row(
+                "convert_lemnos_staged",
+                "hw_convert_staged",
+                "1280x800",
+                times.len(),
+                &st,
+                &format!(
+                    "{dev},staged_b={},copied_b={}",
+                    after.staged_bytes - before.staged_bytes,
+                    after.copied_bytes - before.copied_bytes
+                ),
+                "ok",
+            );
+        }
+    }
+
+    // Zero-copy DMA-BUF.
+    if conv.buffers_are_dma_bufs()
+        && let Ok(zc_pool) = conv.zero_copy_pool::<()>()
+        && let (Ok(mut z_in), Ok(mut z_out)) = (
+            zc_pool.acquire_at(0, FrameEntry::new(20, 0, c_in_fmt, c_in_layouts)),
+            zc_pool.acquire_at(1, FrameEntry::new(21, 0, c_out_fmt, c_out_layouts)),
+        )
+    {
+        fill_nv12_lease(&mut z_in, y1280, uv1280, sw as usize, sh as usize);
+        let before = conv.stats();
+        let mut ok = true;
+        for _ in 0..args.warmup {
+            if let Err(err) = conv.convert(&z_in, &mut z_out) {
+                println!(
+                    "HWCODEC_BENCH name=convert_lemnos_zc status=error extra={dev} reason=\"{err}\""
+                );
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut times = Vec::with_capacity(args.iters);
+            for _ in 0..args.iters {
+                let t0 = Instant::now();
+                if let Err(err) = conv.convert(&z_in, &mut z_out) {
+                    println!(
+                        "HWCODEC_BENCH name=convert_lemnos_zc status=error extra={dev} reason=\"{err}\""
+                    );
+                    ok = false;
+                    break;
+                }
+                times.push(t0.elapsed());
+            }
+            if ok && !times.is_empty() {
+                let after = conv.stats();
+                let st = summarize(&mut times);
+                print_row(
+                    "convert_lemnos_zc",
+                    "hw_convert_dmabuf",
+                    "1280x800",
+                    times.len(),
+                    &st,
+                    &format!(
+                        "{dev},staged_b={},copied_b={},zc_in={},zc_out={}",
+                        after.staged_bytes - before.staged_bytes,
+                        after.copied_bytes - before.copied_bytes,
+                        after.zero_copy_in_jobs - before.zero_copy_in_jobs,
+                        after.zero_copy_out_jobs - before.zero_copy_out_jobs
+                    ),
+                    if after.staged_bytes == before.staged_bytes
+                        && after.copied_bytes == before.copied_bytes
+                    {
+                        "zero_copy_ok"
+                    } else {
+                        "STAGED"
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn bench_hw_codec_suite(args: &Args, y640: &[u8], uv640: &[u8], y1280: &[u8], uv1280: &[u8]) {
+    let blocks = match discover_socket(&args.lemnos_socket) {
         Ok(blocks) => {
             let choice = select_encoder(&blocks);
             println!(
@@ -749,14 +1330,20 @@ fn probe_hw_codec(args: &Args) {
                     b.probe_error.as_deref().unwrap_or("none")
                 );
             }
+            blocks
         }
         Err(e) => {
             println!(
                 "HWCODEC socket={} blocks=0 selected=sw-h264 err=\"{e}\"",
                 args.lemnos_socket.display()
             );
+            Vec::new()
         }
-    }
+    };
+
+    bench_hw_jpeg(args, y640, uv640, y1280, uv1280);
+    bench_hw_a733_h264(args, &blocks, y640, uv640, y1280, uv1280);
+    bench_lemnos_scaler_and_convert(args, y1280, uv1280);
 }
 
 fn main() -> ExitCode {
@@ -836,7 +1423,7 @@ fn main() -> ExitCode {
     bench_h264_cpu("h264_sw_640x480", 640, 480, &y640, &uv640, &args);
     bench_h264_cpu("h264_sw_1280x800", 1280, 800, &y1280, &uv1280, &args);
     if args.hw_codec {
-        probe_hw_codec(&args);
+        bench_hw_codec_suite(&args, &y640, &uv640, &y1280, &uv1280);
     }
 
     if gpu_ok {
