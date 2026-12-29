@@ -33,8 +33,10 @@ pub mod hevc;
 pub mod link;
 pub mod live;
 pub mod rkvenc;
+pub mod v4l2_jpeg;
 pub mod work;
 
+pub use a733_ve::A733VeH264Encoder;
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};
 pub use encode::{
     CodecBlockInfo, EncoderChoice, HwBlockKind, classify_block, discover_blocks, discover_socket,
@@ -42,3 +44,4 @@ pub use encode::{
 };
 pub use link::backoff_ns;
 pub use live::LiveSession;
+pub use v4l2_jpeg::V4l2JpegEncoder;
