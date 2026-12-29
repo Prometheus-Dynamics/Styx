@@ -16,6 +16,7 @@ styx-simd = { path = "../../core/simd" }
 styx-lemnos = { path = "../../core/lemnos" }
 lemnos-core = { workspace = true }
 lemnos-contract-image-scaler = { workspace = true }
+lemnos-contract-image-convert = { workspace = true }
 # The stream platform for mapping a Lemnos stream's buffers on Linux (the same rev as styx-lemnos).
 lemnos-linux-stream = { workspace = true }
 

@@ -32,11 +32,13 @@ use styx_codec_api::{Candidate, CodecError, Implementation, Registry, Selection}
 pub use kernel::{Path, convert_pixels, resample};
 pub use layout::{Filter, Kind, Rgb};
 pub use lemnos::{
-    IMAGE_SCALER_TAG, IN_BUFFER, JOB_TIMEOUT, Lemnos, NAME as LEMNOS_NAME, OUT_BUFFER, Stats,
+    CONVERT_NAME as LEMNOS_CONVERT_NAME, IMAGE_CONVERT_TAG, IMAGE_SCALER_TAG, IN_BUFFER,
+    JOB_TIMEOUT, Lemnos, LemnosConvert, NAME as LEMNOS_NAME, OUT_BUFFER, Stats,
+    rank_device_entry,
 };
 pub use software::{NAME as SOFTWARE_NAME, Software};
 
-/// Registers the hardware converter for every format the layout module handles, through the
+/// Registers the hardware scaler converter for every format the layout module handles, through the
 /// Lemnos service at `socket` as `client_name`. Each is tried on its own, when a request names
 /// its format; a candidate whose service or scaler is missing is skipped with the reason.
 pub fn register_lemnos<M: 'static>(
@@ -56,6 +58,34 @@ pub fn register_lemnos<M: 'static>(
             )?)))
         });
         registry.register(candidate);
+    }
+}
+
+/// Registers the hardware `image.convert/1` converter for every distinct format pair in
+/// [`layout::FORMATS`], through the Lemnos service at `socket` as `client_name`.
+pub fn register_lemnos_convert<M: 'static>(
+    registry: &mut Registry<M>,
+    socket: impl Into<PathBuf>,
+    client_name: impl Into<String>,
+) {
+    let socket: PathBuf = socket.into();
+    let client_name: String = client_name.into();
+    for &input in layout::FORMATS.iter() {
+        for &output in layout::FORMATS.iter() {
+            if input == output {
+                continue;
+            }
+            let (socket, client_name) = (socket.clone(), client_name.clone());
+            let candidate = Candidate::new(lemnos::convert_descriptor(input, output), move || {
+                Ok(Implementation::Converter(Box::new(LemnosConvert::open(
+                    &socket,
+                    &client_name,
+                    input,
+                    output,
+                )?)))
+            });
+            registry.register(candidate);
+        }
     }
 }
 
@@ -84,7 +114,7 @@ pub fn register_software<M: 'static>(registry: &mut Registry<M>, path: Path) {
 /// every candidate's decision in the order the registry considered them.
 pub fn reason<M>(selection: &Selection<M>) -> String {
     let chosen = selection.implementation().descriptor().name;
-    let where_ = if chosen == LEMNOS_NAME {
+    let where_ = if chosen == LEMNOS_NAME || chosen == LEMNOS_CONVERT_NAME {
         "hardware"
     } else {
         "software"

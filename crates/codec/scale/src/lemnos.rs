@@ -1,18 +1,15 @@
-//! The hardware converter: scaling through Lemnos's `image.scaler/1` contract.
+//! Hardware converters through Lemnos's `image.scaler/1` and `image.convert/1` contracts.
 //!
-//! A chip with an image scaler (the RGA, the G2D) serves a job stream. This converter opens it
-//! writable, finds the formats it takes, and for each frame: writes the input image into buffer
-//! [`IN_BUFFER`] of the stream, posts a job naming that buffer and [`OUT_BUFFER`], takes the
-//! completion frame, and copies its bytes into the output frame. One job is in flight at a time,
-//! so the two buffers are never shared with another job.
+//! A chip with an image scaler or format converter (Rockchip RGA3/RGA2, Allwinner G2D, Kendryte
+//! K230 GSDMA) serves a job stream. When multiple blocks advertise `image.scaler/1` or
+//! `image.convert/1`, [`rank_device_entry`] prefers `rga3` over `rga2`/`rga` over `k230-gsdma`
+//! over generic blocks, falling through if a higher-ranked block does not take the requested
+//! format pair.
 //!
-//! The job's images are packed: each plane's rows at their visible width, one plane after
-//! another, as [`layout::packed`] lays them out. Both sides of a job use the same format, so the
-//! only thing a job changes is the size, and only the formats the scaler lists are offered.
-//!
-//! Bytes cross the ring twice (into the input buffer, out of the completion buffer); [`Stats`]
-//! counts them. The output frame is written straight from the completion buffer, so nothing is
-//! allocated per frame.
+//! Both [`Lemnos`] (`image.scaler/1`, same-format resize) and [`LemnosConvert`]
+//! (`image.convert/1`, same-size format conversion) support zero-copy DMA-BUF stream buffer
+//! matching via [`Lemnos::zero_copy_pool`] / [`LemnosConvert::zero_copy_pool`], skipping host
+//! staging memcpys when input/output leases come directly from the job stream's DMA-BUFs.
 
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
@@ -20,6 +17,10 @@ use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lemnos_contract_image_convert::{
+    ConvertJob, ImageConvert, ImageRef as ConvertImageRef, JOB_BYTES as CONVERT_JOB_BYTES,
+    MAX_STREAM_NAME as CONVERT_MAX_STREAM_NAME,
+};
 use lemnos_contract_image_scaler::{
     Filter as ScalerFilter, ImageRef, ImageScaler, JOB_BYTES, MAX_STREAM_NAME, ScaleJob,
 };
@@ -27,18 +28,20 @@ use lemnos_core::{Encode, Writer};
 use lemnos_linux_stream::LinuxStreams;
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
 use styx_format::{FourCc, PlaneGeometry};
-use styx_frame::{
-    BufferMemory, BufferSize, CpuRead, FdMemory, FrameLease, FramePool, MemoryKind,
-};
-use styx_lemnos::{Client, FrameStream};
+use styx_frame::{BufferMemory, BufferSize, CpuRead, FdMemory, FrameLease, FramePool, MemoryKind};
+use styx_lemnos::{Client, DeviceEntry, FrameStream};
 
 use crate::layout::{self, Filter};
 
 /// The tag of a device that scales images.
 pub const IMAGE_SCALER_TAG: &str = "image.scaler/1";
+/// The tag of a device that converts image pixel formats.
+pub const IMAGE_CONVERT_TAG: &str = "image.convert/1";
 
-/// The name the hardware converter is registered and reported under.
+/// The name the hardware scaler converter is registered and reported under.
 pub const NAME: &str = "lemnos-image-scaler";
+/// The name the hardware format converter is registered and reported under.
+pub const CONVERT_NAME: &str = "lemnos-image-convert";
 
 /// The stream buffer the input image is written to.
 pub const IN_BUFFER: u32 = 0;
@@ -48,7 +51,7 @@ pub const OUT_BUFFER: u32 = 1;
 /// How long a job may take before the converter gives up on its completion.
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What the converter has moved, since it was opened.
+/// What a hardware converter has moved, since it was opened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Jobs whose completion was copied out (or completed in place via zero-copy DMA-BUF).
@@ -57,17 +60,50 @@ pub struct Stats {
     pub staged_bytes: u64,
     /// Bytes copied from the completion buffer into the output frame (0 for zero-copy DMA-BUF output jobs).
     pub copied_bytes: u64,
-    /// Jobs the scaler's job stream refused at the post (its queue was full): nothing was queued,
-    /// so the scaler never ran them. Not the stream's Lemnos `refused` stat, which counts only
-    /// jobs that starved for a driver-picked buffer; this converter names both buffers itself.
+    /// Jobs the job stream refused at the post (its queue was full): nothing was queued,
+    /// so the hardware never ran them.
     pub posts_refused: u64,
-    /// Jobs whose input DMA-BUF matched a scaler stream buffer and skipped staging memcpy.
+    /// Jobs whose input DMA-BUF matched a stream buffer and skipped staging memcpy.
     pub zero_copy_in_jobs: u64,
-    /// Jobs whose output DMA-BUF matched a scaler stream buffer and skipped completion memcpy.
+    /// Jobs whose output DMA-BUF matched a stream buffer and skipped completion memcpy.
     pub zero_copy_out_jobs: u64,
 }
 
-/// The descriptor of the hardware converter for `code` to `code`.
+/// Capability preference rank for an `image.scaler/1` or `image.convert/1` device.
+/// Higher values are preferred: `rga3` (30) > `rga2`/`rga` (20) > `k230-gsdma`/`gsdma` (15) > other (10).
+#[must_use]
+pub fn rank_device_entry(name: &str, driver: &str) -> u32 {
+    let n = name.to_ascii_lowercase();
+    let d = driver.to_ascii_lowercase();
+    if n.contains("rga3") || d.contains("rga3") {
+        30
+    } else if n.contains("rga2") || d.contains("rga2") || n.contains("rga") || d.contains("rga") {
+        20
+    } else if n.contains("gsdma") || d.contains("gsdma") || n.contains("k230") || d.contains("k230")
+    {
+        15
+    } else {
+        10
+    }
+}
+
+/// Lists all devices advertising `tag`, sorted by [`rank_device_entry`] descending (then index).
+fn ranked_devices(client: &Client, tag: &str) -> Result<Vec<DeviceEntry>, CodecError> {
+    let mut devices: Vec<DeviceEntry> = client
+        .list()
+        .map_err(unavailable)?
+        .into_iter()
+        .filter(|d| d.tags.iter().any(|t| t == tag))
+        .collect();
+    devices.sort_by(|a, b| {
+        rank_device_entry(&b.name, &b.driver)
+            .cmp(&rank_device_entry(&a.name, &a.driver))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    Ok(devices)
+}
+
+/// The descriptor of the hardware scaler converter for `code` to `code`.
 pub fn descriptor(code: FourCc) -> CodecDescriptor {
     CodecDescriptor {
         kind: CodecKind::Converter,
@@ -78,66 +114,38 @@ pub fn descriptor(code: FourCc) -> CodecDescriptor {
     }
 }
 
-/// A converter on the image scaler of a Lemnos service, for one format.
-pub struct Lemnos {
-    descriptor: CodecDescriptor,
-    /// Kept alive for the stream's session.
+/// The descriptor of the hardware format converter for `input` to `output`.
+pub fn convert_descriptor(input: FourCc, output: FourCc) -> CodecDescriptor {
+    CodecDescriptor {
+        kind: CodecKind::Converter,
+        input,
+        output,
+        backend: Backend::Native,
+        name: CONVERT_NAME,
+    }
+}
+
+/// Shared stream metadata and zero-copy DMA-BUF helpers for Lemnos image job streams.
+struct StreamState {
     _client: Client,
     stream: FrameStream,
+    device_name: String,
+    device_driver: String,
     max_width: usize,
     max_height: usize,
-    /// Whether the underlying job stream's buffers are DMA-BUFs.
     dma_bufs: bool,
-    /// Kernel `(st_dev, st_ino)` identity for each stream DMA-BUF buffer, indexed by buffer number.
     dma_buf_ids: Vec<Option<(u64, u64)>>,
-    /// Number of buffers on the job stream (probed via `buffer_handle`).
     buffer_count: u32,
     identity: u64,
     stats: Stats,
 }
 
-impl Lemnos {
-    /// Connects to the Lemnos service at `socket` as `client_name`, finds the first device
-    /// providing `image.scaler/1`, and opens its job stream for `code`.
-    ///
-    /// Unavailable when there is no service, no scaler, the scaler does not take `code`, or its
-    /// stream has fewer than two buffers. Nothing is started until the first frame.
-    pub fn open(
-        socket: impl AsRef<FsPath>,
-        client_name: &str,
-        code: FourCc,
-    ) -> Result<Self, CodecError> {
-        let client = styx_lemnos::connect(socket, client_name).map_err(unavailable)?;
-        let entry = client
-            .find(IMAGE_SCALER_TAG)
-            .map_err(unavailable)?
-            .ok_or_else(|| {
-                CodecError::Unavailable(format!("no device provides {IMAGE_SCALER_TAG}"))
-            })?;
-        let mut scaler = client
-            .open::<dyn ImageScaler>(&entry.name)
-            .map_err(unavailable)?;
-        let info = ImageScaler::info(&mut scaler).map_err(status)?;
-        let want = code.to_u32();
-        let count = ImageScaler::format_count(&mut scaler).map_err(status)?;
-        let mut takes = false;
-        for index in 0..count {
-            if ImageScaler::format(&mut scaler, index).map_err(status)? == want {
-                takes = true;
-                break;
-            }
-        }
-        if !takes {
-            return Err(CodecError::Unavailable(format!(
-                "{} does not take {code}",
-                entry.name
-            )));
-        }
-        let mut name = [0u8; MAX_STREAM_NAME];
-        let len = ImageScaler::job_stream(&mut scaler, &mut name).map_err(status)?;
-        let stream_name = std::str::from_utf8(&name[..len])
-            .map_err(|_| CodecError::Unavailable("the job stream name is not UTF-8".to_string()))?;
-        drop(scaler);
+impl StreamState {
+    fn try_open_stream(
+        client: &Client,
+        entry: &DeviceEntry,
+        stream_name: &str,
+    ) -> Result<(FrameStream, bool, Vec<Option<(u64, u64)>>, u32), CodecError> {
         let mut stream = client
             .open_stream_writable(entry.index, stream_name, Arc::new(LinuxStreams))
             .map_err(unavailable)?;
@@ -158,41 +166,36 @@ impl Lemnos {
             }
             buffer_count += 1;
         }
-        Ok(Self {
-            descriptor: descriptor(code),
+        Ok((stream, dma_bufs, dma_buf_ids, buffer_count))
+    }
+
+    fn from_opened(
+        client: Client,
+        entry: &DeviceEntry,
+        max_width: u32,
+        max_height: u32,
+        opened: (FrameStream, bool, Vec<Option<(u64, u64)>>, u32),
+    ) -> Self {
+        let (stream, dma_bufs, dma_buf_ids, buffer_count) = opened;
+        Self {
             _client: client,
             stream,
-            max_width: info.max_width as usize,
-            max_height: info.max_height as usize,
+            device_name: entry.name.clone(),
+            device_driver: entry.driver.clone(),
+            max_width: max_width as usize,
+            max_height: max_height as usize,
             dma_bufs,
             dma_buf_ids,
             buffer_count,
             identity: 0,
             stats: Stats::default(),
-        })
+        }
     }
 
-    /// Whether the scaler job stream's buffers are DMA-BUFs (enabling zero-copy fd matching).
-    pub fn buffers_are_dma_bufs(&self) -> bool {
-        self.dma_bufs
-    }
-
-    /// Number of buffers exposed by the scaler's job stream.
-    pub fn buffer_count(&self) -> u32 {
-        self.buffer_count
-    }
-
-    /// Borrowed handle (DMA-BUF or memfd) of stream buffer `buffer`, when present.
-    pub fn buffer_handle(&self, buffer: u32) -> Option<BorrowedFd<'_>> {
-        self.stream.buffer_handle(buffer)
-    }
-
-    /// Builds a writable [`FramePool`] directly over this scaler's job stream buffers so callers
-    /// can pass DMA-BUF leases straight to [`Converter::convert`] with zero copies.
-    pub fn zero_copy_pool<M: Default + Send + Sync>(&self) -> Result<FramePool<M>, CodecError> {
+    fn zero_copy_pool<M: Default + Send + Sync>(&self) -> Result<FramePool<M>, CodecError> {
         if self.buffer_count == 0 {
             return Err(CodecError::Unavailable(
-                "scaler job stream exposes no buffer handles".to_string(),
+                "job stream exposes no buffer handles".to_string(),
             ));
         }
         let mut memories: Vec<Box<dyn BufferMemory>> =
@@ -205,14 +208,14 @@ impl Lemnos {
             let dup = fd
                 .as_fd()
                 .try_clone_to_owned()
-                .map_err(|e| failed("dup scaler buffer", e))?;
+                .map_err(|e| failed("dup job stream buffer", e))?;
             let len = std::fs::File::from(
                 dup.as_fd()
                     .try_clone_to_owned()
-                    .map_err(|e| failed("dup scaler buffer", e))?,
+                    .map_err(|e| failed("dup job stream buffer", e))?,
             )
             .metadata()
-            .map_err(|e| failed("stat scaler buffer", e))?
+            .map_err(|e| failed("stat job stream buffer", e))?
             .len() as usize;
             payload = payload.min(len);
             let mem = if self.dma_bufs {
@@ -220,11 +223,11 @@ impl Lemnos {
             } else {
                 FdMemory::memfd(dup, len, true)
             }
-            .map_err(|e| failed("map scaler buffer", e))?;
+            .map_err(|e| failed("map job stream buffer", e))?;
             memories.push(Box::new(mem) as Box<dyn BufferMemory>);
         }
         FramePool::new(BufferSize::new(payload, 0), memories)
-            .map_err(|e| CodecError::Failed(format!("scaler zero-copy pool: {e:?}")))
+            .map_err(|e| CodecError::Failed(format!("job stream zero-copy pool: {e:?}")))
     }
 
     fn match_stream_buffer<M>(
@@ -268,199 +271,72 @@ impl Lemnos {
             .unwrap_or(preferred)
     }
 
-    /// Completions this converter's reader was too late for (`FrameStream::skipped`). It reads each
-    /// completion of the one job it has in flight, so this stays 0.
-    pub fn skipped(&self) -> u64 {
-        self.stream.skipped()
-    }
-
-    /// What the converter has moved so far.
-    pub fn stats(&self) -> Stats {
-        self.stats
-    }
-}
-
-fn fd_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
-    let dup = fd.try_clone_to_owned().ok()?;
-    let meta = std::fs::File::from(dup).metadata().ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-fn unavailable(error: impl std::fmt::Display) -> CodecError {
-    CodecError::Unavailable(error.to_string())
-}
-
-fn status(error: impl std::fmt::Debug) -> CodecError {
-    CodecError::Failed(format!("image.scaler call: {error:?}"))
-}
-
-fn failed(context: &str, error: impl std::fmt::Display) -> CodecError {
-    CodecError::Failed(format!("{context}: {error}"))
-}
-
-fn image(buffer: u32, width: usize, height: usize, code: FourCc, stride: usize) -> ImageRef {
-    ImageRef {
-        buffer,
-        width: width as u32,
-        height: height as u32,
-        fourcc: code.to_u32(),
-        stride: stride as u32,
-    }
-}
-
-impl std::fmt::Debug for Lemnos {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lemnos")
-            .field("descriptor", &self.descriptor)
-            .field("max", &(self.max_width, self.max_height))
-            .field("stats", &self.stats)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<M> Codec<M> for Lemnos {
-    fn descriptor(&self) -> &CodecDescriptor {
-        &self.descriptor
-    }
-}
-
-/// The planes of a packed image of `code`, `width` x `height`.
-fn geometry(
-    code: FourCc,
-    width: usize,
-    height: usize,
-) -> Result<styx_format::Planes<PlaneGeometry>, CodecError> {
-    layout::packed(code, width, height).map_err(|e| CodecError::Rejected(e.to_string()))
-}
-
-/// Bytes of a packed image: all planes, rows at their visible width.
-fn packed_len(planes: &[PlaneGeometry]) -> usize {
-    planes.iter().map(|p| p.row_bytes * p.rows).sum()
-}
-
-fn plane_of<'a, M>(
-    read: &CpuRead<'a, M>,
-    index: usize,
-) -> Result<styx_frame::Plane<'a>, CodecError> {
-    read.plane(index)
-        .ok_or_else(|| CodecError::Rejected(format!("the frame has no plane {index}")))
-}
-
-impl<M> Converter<M> for Lemnos {
-    fn convert(
+    fn stage_input<M>(
         &mut self,
         input: &FrameLease<M>,
-        output: &mut FrameLease<M>,
-    ) -> Result<(), CodecError> {
-        let code = self.descriptor.input;
-        let (src, dst) = (input.format(), output.format());
-        if src.code != code || dst.code != code {
-            return Err(CodecError::Rejected(format!(
-                "this converter takes {code} to {code}, got {} to {}",
-                src.code, dst.code
-            )));
+        in_planes: &[PlaneGeometry],
+        in_buf: u32,
+        zc_in: bool,
+    ) -> Result<u64, CodecError> {
+        if zc_in {
+            return Ok(0);
         }
-        let (sw, sh) = (
-            src.resolution.width.get() as usize,
-            src.resolution.height.get() as usize,
-        );
-        let (dw, dh) = (
-            dst.resolution.width.get() as usize,
-            dst.resolution.height.get() as usize,
-        );
-        if !layout::fits(code, sw, sh) || !layout::fits(code, dw, dh) {
-            return Err(CodecError::Rejected(format!(
-                "{sw}x{sh} to {dw}x{dh}: sides do not suit {code}"
-            )));
-        }
-        if sw.max(dw) > self.max_width || sh.max(dh) > self.max_height {
-            return Err(CodecError::Rejected(format!(
-                "{sw}x{sh} to {dw}x{dh} is past the scaler's {}x{}",
-                self.max_width, self.max_height
-            )));
-        }
-        let in_planes = geometry(code, sw, sh)?;
-        let out_planes = geometry(code, dw, dh)?;
-        let in_stride = in_planes[0].row_bytes;
-        let out_stride = out_planes[0].row_bytes;
-        let out_len = packed_len(&out_planes);
-        let filter = match layout::filter_for(sw, sh, dw, dh) {
-            Filter::Area => ScalerFilter::Area,
-            Filter::Bilinear => ScalerFilter::Bilinear,
-        };
-
-        // Zero-copy DMA-BUF fast path: when `input` or `output` already lives in one of the
-        // scaler job stream's own DMA-BUF buffers with a tightly packed layout, pass its buffer
-        // index directly to `image.scaler/1` without copying through `IN_BUFFER`/`OUT_BUFFER`.
-        let zc_in = self.match_stream_buffer(input, &in_planes);
-        let zc_out = self
-            .match_stream_buffer(output, &out_planes)
-            .filter(|&b| Some(b) != zc_in);
-        let in_buf = zc_in.unwrap_or_else(|| self.pick_staging_buffer(zc_out, IN_BUFFER));
-        let out_buf = zc_out.unwrap_or_else(|| self.pick_staging_buffer(Some(in_buf), OUT_BUFFER));
-
-        // Stage the input image only when it is not already a zero-copy stream DMA-BUF.
-        let staged = if zc_in.is_some() {
-            0u64
-        } else {
-            let read = input
-                .read()
-                .ok_or_else(|| CodecError::Failed("the input frame is not readable".to_string()))?;
-            let mut offset = 0usize;
-            for (index, g) in in_planes.iter().enumerate() {
-                let p = plane_of(&read, index)?;
-                let plane_bytes = g.row_bytes * g.rows;
-                if p.stride == g.row_bytes {
-                    let slice = p.data.get(..plane_bytes).ok_or_else(|| {
+        let read = input
+            .read()
+            .ok_or_else(|| CodecError::Failed("the input frame is not readable".to_string()))?;
+        let mut offset = 0usize;
+        for (index, g) in in_planes.iter().enumerate() {
+            let p = plane_of(&read, index)?;
+            let plane_bytes = g.row_bytes * g.rows;
+            if p.stride == g.row_bytes {
+                let slice = p.data.get(..plane_bytes).ok_or_else(|| {
+                    CodecError::Rejected(format!("input plane {index} is too small"))
+                })?;
+                self.stream.write(in_buf, offset, slice).map_err(|e| {
+                    CodecError::Rejected(format!(
+                        "the input image does not fit a stream buffer: {e}"
+                    ))
+                })?;
+            } else {
+                for r in 0..g.rows {
+                    let row = p.row_bytes(r, g.row_bytes).ok_or_else(|| {
                         CodecError::Rejected(format!("input plane {index} is too small"))
                     })?;
-                    self.stream.write(in_buf, offset, slice).map_err(|e| {
-                        CodecError::Rejected(format!(
-                            "the input image does not fit a stream buffer: {e}"
-                        ))
-                    })?;
-                } else {
-                    for r in 0..g.rows {
-                        let row = p.row_bytes(r, g.row_bytes).ok_or_else(|| {
-                            CodecError::Rejected(format!("input plane {index} is too small"))
+                    self.stream
+                        .write(in_buf, offset + r * g.row_bytes, row)
+                        .map_err(|e| {
+                            CodecError::Rejected(format!(
+                                "the input image does not fit a stream buffer: {e}"
+                            ))
                         })?;
-                        self.stream
-                            .write(in_buf, offset + r * g.row_bytes, row)
-                            .map_err(|e| {
-                                CodecError::Rejected(format!(
-                                    "the input image does not fit a stream buffer: {e}"
-                                ))
-                            })?;
-                    }
                 }
-                offset += plane_bytes;
             }
-            drop(read);
-            offset as u64
-        };
+            offset += plane_bytes;
+        }
+        Ok(offset as u64)
+    }
 
-        // Post the job, then take its completion.
-        self.identity = self.identity.wrapping_add(1).max(1);
-        let identity = self.identity;
-        let job = ScaleJob {
-            identity,
-            input: image(in_buf, sw, sh, code, in_stride),
-            output: image(out_buf, dw, dh, code, out_stride),
-            filter,
-        };
-        let mut encoded = [0u8; JOB_BYTES];
-        let mut writer = Writer::new(&mut encoded);
-        job.encode(&mut writer).map_err(status)?;
-        let used = writer.len();
+    fn run_and_finish<M>(
+        &mut self,
+        identity: u64,
+        encoded_job: &[u8],
+        output: &mut FrameLease<M>,
+        out_planes: &[PlaneGeometry],
+        out_len: usize,
+        staged: u64,
+        zc_in: bool,
+        zc_out: bool,
+        label: &str,
+    ) -> Result<(), CodecError> {
         if !self
             .stream
-            .post_job(&encoded[..used])
+            .post_job(encoded_job)
             .map_err(|e| failed("post job", e))?
         {
             self.stats.posts_refused += 1;
-            return Err(CodecError::Failed(
-                "the scaler's job queue is full".to_string(),
-            ));
+            return Err(CodecError::Failed(format!(
+                "the {label}'s job queue is full"
+            )));
         }
         loop {
             let Some(frame) = self
@@ -474,7 +350,6 @@ impl<M> Converter<M> for Lemnos {
                 )));
             };
             if frame.identity() != identity {
-                // A completion of a job this converter gave up on: give its buffer back and look on.
                 self.stream
                     .release(frame)
                     .map_err(|e| failed("release", e))?;
@@ -484,7 +359,7 @@ impl<M> Converter<M> for Lemnos {
                 self.stream
                     .release(frame)
                     .map_err(|e| failed("release", e))?;
-                return Err(CodecError::Failed("the scaler failed the job".to_string()));
+                return Err(CodecError::Failed(format!("the {label} failed the job")));
             }
             if frame.len() != out_len {
                 let got = frame.len();
@@ -495,7 +370,7 @@ impl<M> Converter<M> for Lemnos {
                     "completion of {got} bytes, expected {out_len}"
                 )));
             }
-            let copied = if zc_out.is_some() {
+            let copied = if zc_out {
                 0u64
             } else {
                 let bytes = self.stream.bytes(&frame);
@@ -531,13 +406,578 @@ impl<M> Converter<M> for Lemnos {
             self.stats.jobs += 1;
             self.stats.staged_bytes += staged;
             self.stats.copied_bytes += copied;
-            if zc_in.is_some() {
+            if zc_in {
                 self.stats.zero_copy_in_jobs += 1;
             }
-            if zc_out.is_some() {
+            if zc_out {
                 self.stats.zero_copy_out_jobs += 1;
             }
             return Ok(());
         }
+    }
+}
+
+/// A converter on the image scaler (`image.scaler/1`) of a Lemnos service, for one format.
+pub struct Lemnos {
+    descriptor: CodecDescriptor,
+    state: StreamState,
+}
+
+impl Lemnos {
+    /// Connects to the Lemnos service at `socket` as `client_name`, ranks all devices providing
+    /// `image.scaler/1` (`rga3` > `rga2`/`rga` > `k230-gsdma` > other), and opens the highest-ranked
+    /// scaler that takes `code`.
+    pub fn open(
+        socket: impl AsRef<FsPath>,
+        client_name: &str,
+        code: FourCc,
+    ) -> Result<Self, CodecError> {
+        let client = styx_lemnos::connect(socket, client_name).map_err(unavailable)?;
+        let entries = ranked_devices(&client, IMAGE_SCALER_TAG)?;
+        if entries.is_empty() {
+            return Err(CodecError::Unavailable(format!(
+                "no device provides {IMAGE_SCALER_TAG}"
+            )));
+        }
+        let want = code.to_u32();
+        let mut last_err = None;
+        for entry in entries {
+            let mut scaler = match client.open::<dyn ImageScaler>(&entry.name) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(unavailable(e));
+                    continue;
+                }
+            };
+            let info = match ImageScaler::info(&mut scaler) {
+                Ok(i) => i,
+                Err(e) => {
+                    last_err = Some(status(e));
+                    continue;
+                }
+            };
+            let count = match ImageScaler::format_count(&mut scaler) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(status(e));
+                    continue;
+                }
+            };
+            let mut takes = false;
+            for index in 0..count {
+                if ImageScaler::format(&mut scaler, index).map_err(status)? == want {
+                    takes = true;
+                    break;
+                }
+            }
+            if !takes {
+                last_err = Some(CodecError::Unavailable(format!(
+                    "{} does not take {code}",
+                    entry.name
+                )));
+                continue;
+            }
+            let mut name = [0u8; MAX_STREAM_NAME];
+            let len = match ImageScaler::job_stream(&mut scaler, &mut name) {
+                Ok(l) => l,
+                Err(e) => {
+                    last_err = Some(status(e));
+                    continue;
+                }
+            };
+            let stream_name = match std::str::from_utf8(&name[..len]) {
+                Ok(s) => s.to_owned(),
+                Err(_) => {
+                    last_err = Some(CodecError::Unavailable(
+                        "the job stream name is not UTF-8".to_string(),
+                    ));
+                    continue;
+                }
+            };
+            drop(scaler);
+            match StreamState::try_open_stream(&client, &entry, &stream_name) {
+                Ok(opened) => {
+                    return Ok(Self {
+                        descriptor: descriptor(code),
+                        state: StreamState::from_opened(
+                            client,
+                            &entry,
+                            info.max_width,
+                            info.max_height,
+                            opened,
+                        ),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CodecError::Unavailable(format!("no device provides {IMAGE_SCALER_TAG} for {code}"))
+        }))
+    }
+
+    /// Name of the selected Lemnos scaler device (e.g. `rga3`, `rga2`, `scaler0`).
+    pub fn device_name(&self) -> &str {
+        &self.state.device_name
+    }
+
+    /// Driver name of the selected Lemnos scaler device.
+    pub fn device_driver(&self) -> &str {
+        &self.state.device_driver
+    }
+
+    /// Whether the scaler job stream's buffers are DMA-BUFs (enabling zero-copy fd matching).
+    pub fn buffers_are_dma_bufs(&self) -> bool {
+        self.state.dma_bufs
+    }
+
+    /// Number of buffers exposed by the scaler's job stream.
+    pub fn buffer_count(&self) -> u32 {
+        self.state.buffer_count
+    }
+
+    /// Borrowed handle (DMA-BUF or memfd) of stream buffer `buffer`, when present.
+    pub fn buffer_handle(&self, buffer: u32) -> Option<BorrowedFd<'_>> {
+        self.state.stream.buffer_handle(buffer)
+    }
+
+    /// Builds a writable [`FramePool`] directly over this scaler's job stream buffers so callers
+    /// can pass DMA-BUF leases straight to [`Converter::convert`] with zero copies.
+    pub fn zero_copy_pool<M: Default + Send + Sync>(&self) -> Result<FramePool<M>, CodecError> {
+        self.state.zero_copy_pool()
+    }
+
+    /// Completions this converter's reader was too late for (`FrameStream::skipped`).
+    pub fn skipped(&self) -> u64 {
+        self.state.stream.skipped()
+    }
+
+    /// What the converter has moved so far.
+    pub fn stats(&self) -> Stats {
+        self.state.stats
+    }
+}
+
+impl std::fmt::Debug for Lemnos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lemnos")
+            .field("descriptor", &self.descriptor)
+            .field("device", &self.state.device_name)
+            .field("driver", &self.state.device_driver)
+            .field("max", &(self.state.max_width, self.state.max_height))
+            .field("stats", &self.state.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M> Codec<M> for Lemnos {
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.descriptor
+    }
+}
+
+impl<M> Converter<M> for Lemnos {
+    fn convert(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        let code = self.descriptor.input;
+        let (src, dst) = (input.format(), output.format());
+        if src.code != code || dst.code != code {
+            return Err(CodecError::Rejected(format!(
+                "this converter takes {code} to {code}, got {} to {}",
+                src.code, dst.code
+            )));
+        }
+        let (sw, sh) = (
+            src.resolution.width.get() as usize,
+            src.resolution.height.get() as usize,
+        );
+        let (dw, dh) = (
+            dst.resolution.width.get() as usize,
+            dst.resolution.height.get() as usize,
+        );
+        if !layout::fits(code, sw, sh) || !layout::fits(code, dw, dh) {
+            return Err(CodecError::Rejected(format!(
+                "{sw}x{sh} to {dw}x{dh}: sides do not suit {code}"
+            )));
+        }
+        if sw.max(dw) > self.state.max_width || sh.max(dh) > self.state.max_height {
+            return Err(CodecError::Rejected(format!(
+                "{sw}x{sh} to {dw}x{dh} is past the scaler's {}x{}",
+                self.state.max_width, self.state.max_height
+            )));
+        }
+        let in_planes = geometry(code, sw, sh)?;
+        let out_planes = geometry(code, dw, dh)?;
+        let in_stride = in_planes[0].row_bytes;
+        let out_stride = out_planes[0].row_bytes;
+        let out_len = packed_len(&out_planes);
+        let filter = match layout::filter_for(sw, sh, dw, dh) {
+            Filter::Area => ScalerFilter::Area,
+            Filter::Bilinear => ScalerFilter::Bilinear,
+        };
+
+        let zc_in = self.state.match_stream_buffer(input, &in_planes);
+        let zc_out = self
+            .state
+            .match_stream_buffer(output, &out_planes)
+            .filter(|&b| Some(b) != zc_in);
+        let in_buf = zc_in.unwrap_or_else(|| self.state.pick_staging_buffer(zc_out, IN_BUFFER));
+        let out_buf =
+            zc_out.unwrap_or_else(|| self.state.pick_staging_buffer(Some(in_buf), OUT_BUFFER));
+        let staged = self
+            .state
+            .stage_input(input, &in_planes, in_buf, zc_in.is_some())?;
+
+        self.state.identity = self.state.identity.wrapping_add(1).max(1);
+        let identity = self.state.identity;
+        let job = ScaleJob {
+            identity,
+            input: image(in_buf, sw, sh, code, in_stride),
+            output: image(out_buf, dw, dh, code, out_stride),
+            filter,
+        };
+        let mut encoded = [0u8; JOB_BYTES];
+        let mut writer = Writer::new(&mut encoded);
+        job.encode(&mut writer).map_err(status)?;
+        let used = writer.len();
+        self.state.run_and_finish(
+            identity,
+            &encoded[..used],
+            output,
+            &out_planes,
+            out_len,
+            staged,
+            zc_in.is_some(),
+            zc_out.is_some(),
+            "scaler",
+        )
+    }
+}
+
+/// A hardware format converter on Lemnos's `image.convert/1` contract (Rockchip RGA2/RGA3,
+/// Kendryte K230 GSDMA), supporting zero-copy DMA-BUF input/output buffer matching.
+pub struct LemnosConvert {
+    descriptor: CodecDescriptor,
+    state: StreamState,
+}
+
+impl LemnosConvert {
+    /// Connects to the Lemnos service at `socket` as `client_name`, ranks all devices providing
+    /// `image.convert/1` (`rga3` > `rga2`/`rga` > `k230-gsdma` > other), and opens the
+    /// highest-ranked converter supporting `input` -> `output`.
+    pub fn open(
+        socket: impl AsRef<FsPath>,
+        client_name: &str,
+        input: FourCc,
+        output: FourCc,
+    ) -> Result<Self, CodecError> {
+        let client = styx_lemnos::connect(socket, client_name).map_err(unavailable)?;
+        let entries = ranked_devices(&client, IMAGE_CONVERT_TAG)?;
+        if entries.is_empty() {
+            return Err(CodecError::Unavailable(format!(
+                "no device provides {IMAGE_CONVERT_TAG}"
+            )));
+        }
+        let want_in = input.to_u32();
+        let want_out = output.to_u32();
+        let mut last_err = None;
+        for entry in entries {
+            let mut conv = match client.open::<dyn ImageConvert>(&entry.name) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(unavailable(e));
+                    continue;
+                }
+            };
+            let info = match ImageConvert::info(&mut conv) {
+                Ok(i) => i,
+                Err(e) => {
+                    last_err = Some(convert_status(e));
+                    continue;
+                }
+            };
+            let count = match ImageConvert::conversion_count(&mut conv) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(convert_status(e));
+                    continue;
+                }
+            };
+            let mut takes = false;
+            for index in 0..count {
+                let pair = ImageConvert::conversion(&mut conv, index).map_err(convert_status)?;
+                if pair.from == want_in && pair.to == want_out {
+                    takes = true;
+                    break;
+                }
+            }
+            if !takes {
+                last_err = Some(CodecError::Unavailable(format!(
+                    "{} does not convert {input} to {output}",
+                    entry.name
+                )));
+                continue;
+            }
+            let mut name = [0u8; CONVERT_MAX_STREAM_NAME];
+            let len = match ImageConvert::job_stream(&mut conv, &mut name) {
+                Ok(l) => l,
+                Err(e) => {
+                    last_err = Some(convert_status(e));
+                    continue;
+                }
+            };
+            let stream_name = match std::str::from_utf8(&name[..len]) {
+                Ok(s) => s.to_owned(),
+                Err(_) => {
+                    last_err = Some(CodecError::Unavailable(
+                        "the job stream name is not UTF-8".to_string(),
+                    ));
+                    continue;
+                }
+            };
+            drop(conv);
+            match StreamState::try_open_stream(&client, &entry, &stream_name) {
+                Ok(opened) => {
+                    return Ok(Self {
+                        descriptor: convert_descriptor(input, output),
+                        state: StreamState::from_opened(
+                            client,
+                            &entry,
+                            info.max_width,
+                            info.max_height,
+                            opened,
+                        ),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CodecError::Unavailable(format!(
+                "no device provides {IMAGE_CONVERT_TAG} for {input}->{output}"
+            ))
+        }))
+    }
+
+    /// Name of the selected Lemnos converter device (e.g. `rga3`, `rga2`, `k230-gsdma`).
+    pub fn device_name(&self) -> &str {
+        &self.state.device_name
+    }
+
+    /// Driver name of the selected Lemnos converter device.
+    pub fn device_driver(&self) -> &str {
+        &self.state.device_driver
+    }
+
+    /// Whether the converter job stream's buffers are DMA-BUFs (enabling zero-copy fd matching).
+    pub fn buffers_are_dma_bufs(&self) -> bool {
+        self.state.dma_bufs
+    }
+
+    /// Number of buffers exposed by the converter's job stream.
+    pub fn buffer_count(&self) -> u32 {
+        self.state.buffer_count
+    }
+
+    /// Borrowed handle (DMA-BUF or memfd) of stream buffer `buffer`, when present.
+    pub fn buffer_handle(&self, buffer: u32) -> Option<BorrowedFd<'_>> {
+        self.state.stream.buffer_handle(buffer)
+    }
+
+    /// Builds a writable [`FramePool`] directly over this converter's job stream buffers for
+    /// zero-copy DMA-BUF conversion.
+    pub fn zero_copy_pool<M: Default + Send + Sync>(&self) -> Result<FramePool<M>, CodecError> {
+        self.state.zero_copy_pool()
+    }
+
+    /// Completions this converter's reader was too late for (`FrameStream::skipped`).
+    pub fn skipped(&self) -> u64 {
+        self.state.stream.skipped()
+    }
+
+    /// What the converter has moved so far.
+    pub fn stats(&self) -> Stats {
+        self.state.stats
+    }
+}
+
+impl std::fmt::Debug for LemnosConvert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LemnosConvert")
+            .field("descriptor", &self.descriptor)
+            .field("device", &self.state.device_name)
+            .field("driver", &self.state.device_driver)
+            .field("max", &(self.state.max_width, self.state.max_height))
+            .field("stats", &self.state.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M> Codec<M> for LemnosConvert {
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.descriptor
+    }
+}
+
+impl<M> Converter<M> for LemnosConvert {
+    fn convert(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        let (want_in, want_out) = (self.descriptor.input, self.descriptor.output);
+        let (src, dst) = (input.format(), output.format());
+        if src.code != want_in || dst.code != want_out {
+            return Err(CodecError::Rejected(format!(
+                "this converter takes {want_in} to {want_out}, got {} to {}",
+                src.code, dst.code
+            )));
+        }
+        let (sw, sh) = (
+            src.resolution.width.get() as usize,
+            src.resolution.height.get() as usize,
+        );
+        let (dw, dh) = (
+            dst.resolution.width.get() as usize,
+            dst.resolution.height.get() as usize,
+        );
+        if sw != dw || sh != dh {
+            return Err(CodecError::Rejected(format!(
+                "image.convert/1 requires identical dimensions, got {sw}x{sh} -> {dw}x{dh}"
+            )));
+        }
+        if !layout::fits(want_in, sw, sh) || !layout::fits(want_out, dw, dh) {
+            return Err(CodecError::Rejected(format!(
+                "{sw}x{sh}: sides do not suit {want_in}->{want_out}"
+            )));
+        }
+        if sw > self.state.max_width || sh > self.state.max_height {
+            return Err(CodecError::Rejected(format!(
+                "{sw}x{sh} is past the converter's {}x{}",
+                self.state.max_width, self.state.max_height
+            )));
+        }
+        let in_planes = geometry(want_in, sw, sh)?;
+        let out_planes = geometry(want_out, dw, dh)?;
+        let in_stride = in_planes[0].row_bytes;
+        let out_stride = out_planes[0].row_bytes;
+        let out_len = packed_len(&out_planes);
+
+        // `image.convert/1` mandates distinct input and output buffers.
+        let zc_in = self.state.match_stream_buffer(input, &in_planes);
+        let zc_out = self
+            .state
+            .match_stream_buffer(output, &out_planes)
+            .filter(|&b| Some(b) != zc_in);
+        let in_buf = zc_in.unwrap_or_else(|| self.state.pick_staging_buffer(zc_out, IN_BUFFER));
+        let out_buf =
+            zc_out.unwrap_or_else(|| self.state.pick_staging_buffer(Some(in_buf), OUT_BUFFER));
+        let staged = self
+            .state
+            .stage_input(input, &in_planes, in_buf, zc_in.is_some())?;
+
+        self.state.identity = self.state.identity.wrapping_add(1).max(1);
+        let identity = self.state.identity;
+        let job = ConvertJob {
+            identity,
+            input: ConvertImageRef {
+                buffer: in_buf,
+                width: sw as u32,
+                height: sh as u32,
+                fourcc: want_in.to_u32(),
+                stride: in_stride as u32,
+            },
+            output: ConvertImageRef {
+                buffer: out_buf,
+                width: dw as u32,
+                height: dh as u32,
+                fourcc: want_out.to_u32(),
+                stride: out_stride as u32,
+            },
+        };
+        let mut encoded = [0u8; CONVERT_JOB_BYTES];
+        let mut writer = Writer::new(&mut encoded);
+        job.encode(&mut writer).map_err(convert_status)?;
+        let used = writer.len();
+        self.state.run_and_finish(
+            identity,
+            &encoded[..used],
+            output,
+            &out_planes,
+            out_len,
+            staged,
+            zc_in.is_some(),
+            zc_out.is_some(),
+            "converter",
+        )
+    }
+}
+
+fn fd_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    let dup = fd.try_clone_to_owned().ok()?;
+    let meta = std::fs::File::from(dup).metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+fn unavailable(error: impl std::fmt::Display) -> CodecError {
+    CodecError::Unavailable(error.to_string())
+}
+
+fn status(error: impl std::fmt::Debug) -> CodecError {
+    CodecError::Failed(format!("image.scaler call: {error:?}"))
+}
+
+fn convert_status(error: impl std::fmt::Debug) -> CodecError {
+    CodecError::Failed(format!("image.convert call: {error:?}"))
+}
+
+fn failed(context: &str, error: impl std::fmt::Display) -> CodecError {
+    CodecError::Failed(format!("{context}: {error}"))
+}
+
+fn image(buffer: u32, width: usize, height: usize, code: FourCc, stride: usize) -> ImageRef {
+    ImageRef {
+        buffer,
+        width: width as u32,
+        height: height as u32,
+        fourcc: code.to_u32(),
+        stride: stride as u32,
+    }
+}
+
+/// The planes of a packed image of `code`, `width` x `height`.
+fn geometry(
+    code: FourCc,
+    width: usize,
+    height: usize,
+) -> Result<styx_format::Planes<PlaneGeometry>, CodecError> {
+    layout::packed(code, width, height).map_err(|e| CodecError::Rejected(e.to_string()))
+}
+
+/// Bytes of a packed image: all planes, rows at their visible width.
+fn packed_len(planes: &[PlaneGeometry]) -> usize {
+    planes.iter().map(|p| p.row_bytes * p.rows).sum()
+}
+
+fn plane_of<'a, M>(
+    read: &CpuRead<'a, M>,
+    index: usize,
+) -> Result<styx_frame::Plane<'a>, CodecError> {
+    read.plane(index)
+        .ok_or_else(|| CodecError::Rejected(format!("the frame has no plane {index}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_rga3_over_rga2_over_gsdma_over_other() {
+        assert!(rank_device_entry("rga3", "rockchip-rga") > rank_device_entry("rga2", "rockchip-rga"));
+        assert!(rank_device_entry("rga2_core0", "rga") > rank_device_entry("gsdma0", "k230-gsdma"));
+        assert!(rank_device_entry("k230-gsdma", "platform") > rank_device_entry("scaler0", "sim"));
     }
 }
