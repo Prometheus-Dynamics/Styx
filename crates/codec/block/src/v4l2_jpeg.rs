@@ -421,16 +421,8 @@ impl V4l2JpegEncoder {
             })
         };
 
-        let got_out = v4l2::s_fmt(fd, out_type, &out_fmt)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: output S_FMT: {e}")))?;
-        let out_planes: Vec<PlaneFormat> = match got_out {
-            Format::Single(p) => vec![PlaneFormat {
-                size_image: p.size_image.max(width * height * 3 / 2),
-                bytes_per_line: p.bytes_per_line.max(width),
-            }],
-            Format::Multi(m) => m.planes[..m.num_planes as usize].to_vec(),
-        };
-
+        // V4L2 M2M encoders (including mainline hantro-vpu VEPU121) reset the OUTPUT
+        // format when S_FMT(CAPTURE) runs, so negotiate CAPTURE JPEG first, then OUTPUT.
         let cap_fmt = if self.node.multiplanar {
             let mut mp = PixFormatMplane {
                 width,
@@ -455,7 +447,29 @@ impl V4l2JpegEncoder {
         };
         let got_cap = v4l2::s_fmt(fd, cap_type, &cap_fmt)
             .map_err(|e| CodecError::Failed(format!("{NAME}: capture S_FMT JPEG: {e}")))?;
-        let cap_num_planes = got_cap.num_planes() as u32;
+        let cap_num_planes = got_cap.num_planes().max(1) as u32;
+
+        let got_out = v4l2::s_fmt(fd, out_type, &out_fmt)
+            .map_err(|e| CodecError::Failed(format!("{NAME}: output S_FMT: {e}")))?;
+        let out_planes: Vec<PlaneFormat> = match got_out {
+            Format::Single(p) => vec![PlaneFormat {
+                size_image: p.size_image.max(width * height * 3 / 2),
+                bytes_per_line: p.bytes_per_line.max(width),
+            }],
+            Format::Multi(m) => m.planes[..m.num_planes as usize].to_vec(),
+        };
+        if out_planes.is_empty() {
+            return Err(CodecError::Failed(format!(
+                "{NAME}: output S_FMT returned 0 planes"
+            )));
+        }
+
+        let release_queues = || {
+            let _ = v4l2::streamoff(fd, out_type);
+            let _ = v4l2::streamoff(fd, cap_type);
+            let _ = v4l2::reqbufs(fd, cap_type, Memory::Mmap, 0);
+            let _ = v4l2::reqbufs(fd, out_type, Memory::Mmap, 0);
+        };
 
         let req_out = v4l2::reqbufs(fd, out_type, Memory::Mmap, 1)
             .map_err(|e| CodecError::Failed(format!("{NAME}: output REQBUFS: {e}")))?;
@@ -464,36 +478,76 @@ impl V4l2JpegEncoder {
                 "{NAME}: output queue granted 0 buffers"
             )));
         }
-        let req_cap = v4l2::reqbufs(fd, cap_type, Memory::Mmap, 1)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: capture REQBUFS: {e}")))?;
+        let req_cap = match v4l2::reqbufs(fd, cap_type, Memory::Mmap, 1) {
+            Ok(r) => r,
+            Err(e) => {
+                release_queues();
+                return Err(CodecError::Failed(format!("{NAME}: capture REQBUFS: {e}")));
+            }
+        };
         if req_cap.count == 0 {
-            let _ = v4l2::reqbufs(fd, out_type, Memory::Mmap, 0);
+            release_queues();
             return Err(CodecError::Failed(format!(
                 "{NAME}: capture queue granted 0 buffers"
             )));
         }
 
-        let out_info = v4l2::querybuf(fd, out_type, 0, out_planes.len() as u32)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: output QUERYBUF: {e}")))?;
+        let out_info = match v4l2::querybuf(fd, out_type, 0, out_planes.len() as u32) {
+            Ok(info) => info,
+            Err(e) => {
+                release_queues();
+                return Err(CodecError::Failed(format!(
+                    "{NAME}: output QUERYBUF (planes={}): {e}",
+                    out_planes.len()
+                )));
+            }
+        };
         let mut in_maps = Vec::with_capacity(out_info.num_planes as usize);
         for p in &out_info.planes[..out_info.num_planes as usize] {
-            let map = Mapping::new(fd, p.length as usize, u64::from(p.offset), true)
-                .map_err(|e| CodecError::Failed(format!("{NAME}: mmap output buf: {e}")))?;
-            in_maps.push(map);
+            match Mapping::new(fd, p.length as usize, u64::from(p.offset), true) {
+                Ok(map) => in_maps.push(map),
+                Err(e) => {
+                    drop(in_maps);
+                    release_queues();
+                    return Err(CodecError::Failed(format!("{NAME}: mmap output buf: {e}")));
+                }
+            }
         }
 
-        let cap_info = v4l2::querybuf(fd, cap_type, 0, cap_num_planes)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: capture QUERYBUF: {e}")))?;
+        let cap_info = match v4l2::querybuf(fd, cap_type, 0, cap_num_planes) {
+            Ok(info) => info,
+            Err(e) => {
+                drop(in_maps);
+                release_queues();
+                return Err(CodecError::Failed(format!(
+                    "{NAME}: capture QUERYBUF (planes={cap_num_planes}): {e}"
+                )));
+            }
+        };
         let cap_p = cap_info.planes[0];
-        let out_map = Mapping::new(fd, cap_p.length as usize, u64::from(cap_p.offset), false)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: mmap capture buf: {e}")))?;
+        let out_map = match Mapping::new(fd, cap_p.length as usize, u64::from(cap_p.offset), false) {
+            Ok(map) => map,
+            Err(e) => {
+                drop(in_maps);
+                release_queues();
+                return Err(CodecError::Failed(format!(
+                    "{NAME}: mmap capture buf: {e}"
+                )));
+            }
+        };
 
         let _ = v4l2::s_ctrl(fd, CID_JPEG_COMPRESSION_QUALITY, i32::from(self.quality));
 
-        v4l2::streamon(fd, out_type)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: output STREAMON: {e}")))?;
+        if let Err(e) = v4l2::streamon(fd, out_type) {
+            drop(in_maps);
+            drop(out_map);
+            release_queues();
+            return Err(CodecError::Failed(format!("{NAME}: output STREAMON: {e}")));
+        }
         if let Err(e) = v4l2::streamon(fd, cap_type) {
-            let _ = v4l2::streamoff(fd, out_type);
+            drop(in_maps);
+            drop(out_map);
+            release_queues();
             return Err(CodecError::Failed(format!("{NAME}: capture STREAMON: {e}")));
         }
 
