@@ -91,7 +91,7 @@ impl Dst {
 macro_rules! tone {
     ($acc:literal, $out:literal) => {
         concat!(
-            "vsetvli zero, {n}, e8, mf2, ta, ma\n",
+            "vsetvli zero, {n}, e8, mf2, ta, mu\n",
             "vnsrl.wi v2, ",
             $acc,
             ", 8\n",
