@@ -480,3 +480,33 @@ fn an_encoded_stream_from_styx_h264_decodes_frame_by_frame() {
     // The IDR of frame 3 is in the tracker; frame 4 is the picture still open.
     assert_eq!(decoder.dpb().frames().count(), 1);
 }
+
+#[test]
+fn frame_based_mode_sets_decode_mode_and_omits_slice_controls() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut decoder = decoder(&state);
+    decoder.set_decode_mode(h264::DecodeMode::FrameBased);
+    assert_eq!(decoder.decode_mode(), h264::DecodeMode::FrameBased);
+    decoder.set_parameter_sets(STREAM).unwrap();
+    let pool = pool();
+    let mut held = Vec::new();
+    let slices = fixture_slices();
+    decode(&mut decoder, &pool, &mut held, &slices[0], 0).unwrap();
+
+    let state = state.lock().unwrap();
+    let seen = &state.jobs[0];
+    assert_eq!(
+        word(item(seen, sys::CID_DECODE_MODE), 0) as i32,
+        sys::DECODE_MODE_FRAME_BASED
+    );
+    assert_eq!(
+        word(item(seen, sys::CID_START_CODE), 0) as i32,
+        sys::START_CODE_ANNEX_B
+    );
+    let t = tags(seen);
+    assert!(t.contains(&sys::CID_SPS));
+    assert!(t.contains(&sys::CID_PPS));
+    assert!(t.contains(&sys::CID_DECODE_PARAMS));
+    assert!(!t.contains(&sys::CID_SLICE_PARAMS));
+    assert!(!t.contains(&sys::CID_PRED_WEIGHTS));
+}

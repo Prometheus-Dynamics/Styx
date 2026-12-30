@@ -444,10 +444,32 @@ fn decode_params(view: &SliceView<'_>) -> Result<sys::DecodeParams, CodecError> 
     Ok(p)
 }
 
-/// Writes the block's controls for a slice into `out`, which the caller has cleared. An error
-/// refuses the slice: a value that does not fit its structure, or a slice the controls cannot
-/// express.
+/// Stateless H.264 decode mode (`V4L2_CID_STATELESS_H264_DECODE_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeMode {
+    /// One complete frame per OUTPUT buffer (`V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED`).
+    /// Omits `CID_SLICE_PARAMS` and `CID_PRED_WEIGHTS`.
+    FrameBased,
+    /// One slice per OUTPUT buffer (`V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED`).
+    #[default]
+    SliceBased,
+}
+
+/// Writes the block's controls for a slice into `out`, which the caller has cleared, using
+/// [`DecodeMode::SliceBased`]. An error refuses the slice: a value that does not fit its
+/// structure, or a slice the controls cannot express.
 pub fn write(view: &SliceView<'_>, out: &mut Controls) -> Result<(), CodecError> {
+    write_with_mode(view, DecodeMode::SliceBased, out)
+}
+
+/// Writes the block's controls for a slice or frame into `out`, which the caller has cleared.
+/// In [`DecodeMode::FrameBased`], `CID_DECODE_MODE` is set to `DECODE_MODE_FRAME_BASED` (`1`)
+/// and slice-only controls (`CID_SLICE_PARAMS`, `CID_PRED_WEIGHTS`) are omitted.
+pub fn write_with_mode(
+    view: &SliceView<'_>,
+    mode: DecodeMode,
+    out: &mut Controls,
+) -> Result<(), CodecError> {
     if view.header.redundant_pic_cnt != 0 {
         return Err(CodecError::Rejected(
             "a redundant slice is not decoded".into(),
@@ -456,20 +478,23 @@ pub fn write(view: &SliceView<'_>, out: &mut Controls) -> Result<(), CodecError>
     let matrix = scaling_matrix(view.sps, view.pps);
     let sps = sps_control(view.sps)?;
     let pps = pps_control(view.pps, matrix.is_some())?;
-    out.push(
-        sys::CID_DECODE_MODE,
-        &sys::DECODE_MODE_SLICE_BASED.to_le_bytes(),
-    );
+    let decode_mode = match mode {
+        DecodeMode::FrameBased => sys::DECODE_MODE_FRAME_BASED,
+        DecodeMode::SliceBased => sys::DECODE_MODE_SLICE_BASED,
+    };
+    out.push(sys::CID_DECODE_MODE, &decode_mode.to_le_bytes());
     out.push(sys::CID_START_CODE, &sys::START_CODE_ANNEX_B.to_le_bytes());
     out.push(sys::CID_SPS, sps.as_bytes());
     out.push(sys::CID_PPS, pps.as_bytes());
     if let Some(matrix) = matrix {
         out.push(sys::CID_SCALING_MATRIX, matrix.as_bytes());
     }
-    if let Some(weights) = pred_weights(view.header)? {
-        out.push(sys::CID_PRED_WEIGHTS, weights.as_bytes());
+    if mode == DecodeMode::SliceBased {
+        if let Some(weights) = pred_weights(view.header)? {
+            out.push(sys::CID_PRED_WEIGHTS, weights.as_bytes());
+        }
+        out.push(sys::CID_SLICE_PARAMS, slice_params(view)?.as_bytes());
     }
-    out.push(sys::CID_SLICE_PARAMS, slice_params(view)?.as_bytes());
     out.push(sys::CID_DECODE_PARAMS, decode_params(view)?.as_bytes());
     Ok(())
 }

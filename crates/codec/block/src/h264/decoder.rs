@@ -31,7 +31,7 @@ use styx_codec_api::{
 
 use crate::bitstream::unescape;
 use crate::decoder::Session;
-use crate::h264::controls::{self, Controls, SliceView};
+use crate::h264::controls::{self, Controls, DecodeMode, SliceView};
 use crate::h264::dpb::{Dpb, NONE};
 use crate::h264::poc::{Pic, PocState};
 use crate::h264::ps::{Pps, Sps, parse_pps, parse_sps, peek_pps_id};
@@ -72,6 +72,7 @@ pub struct H264Decoder {
     /// The work of one job, allocated once.
     work: Box<[u8]>,
     stamps: Stamps,
+    decode_mode: DecodeMode,
 }
 
 impl H264Decoder {
@@ -91,7 +92,18 @@ impl H264Decoder {
             controls: Controls::default(),
             work: vec![0; work::WORK_BYTES].into_boxed_slice(),
             stamps: Stamps::default(),
+            decode_mode: DecodeMode::SliceBased,
         }
+    }
+
+    /// Sets the stateless decode mode ([`DecodeMode::SliceBased`] by default).
+    pub fn set_decode_mode(&mut self, mode: DecodeMode) {
+        self.decode_mode = mode;
+    }
+
+    /// Returns the configured stateless decode mode.
+    pub fn decode_mode(&self) -> DecodeMode {
+        self.decode_mode
     }
 
     /// Whether a session is open.
@@ -314,7 +326,7 @@ impl<M> Decoder<M> for H264Decoder {
             lists: &lists,
             dpb: &self.dpb,
         };
-        controls::write(&view, &mut self.controls).map_err(rejected)?;
+        controls::write_with_mode(&view, self.decode_mode, &mut self.controls).map_err(rejected)?;
         let controls: Vec<(u32, &[u8])> = self.controls.iter().collect();
 
         let stamp_ns = self
