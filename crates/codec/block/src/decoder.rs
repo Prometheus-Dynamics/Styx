@@ -33,6 +33,10 @@ use crate::work::{self, Job, Setup, Stamps};
 /// The name the decoder registers under.
 pub const NAME: &str = "hevc-v4l2-stateless";
 
+/// Broadcom SAND128 tiled NV12 (`V4L2_PIX_FMT_NV12_COL128`), 1-plane, width aligned to 128 and
+/// height aligned to 16. Used by BCM2712 `rpi-hevc-dec`.
+pub const NC12: FourCc = FourCc::new(*b"NC12");
+
 /// A block session: where a decode job runs. The live one is the Lemnos job stream; tests use a
 /// simulated one.
 pub trait Session: Send {
@@ -166,7 +170,7 @@ impl<M> Decoder<M> for HevcDecoder {
             return Err(rejected("no parameter sets: call set_parameter_sets first"));
         };
         let format = output.format();
-        if format.code != FourCc::NV12 {
+        if format.code != FourCc::NV12 && format.code != NC12 {
             return Err(rejected(format!("picture format {}", format.code)));
         }
         let (width, height) = (
@@ -237,7 +241,7 @@ impl<M> Decoder<M> for HevcDecoder {
                 coded: sys::PIX_FMT_HEVC_SLICE,
                 width,
                 height,
-                picture: FourCc::NV12.to_u32(),
+                picture: format.code.to_u32(),
                 planes: 1,
             },
             stamp_ns,

@@ -327,3 +327,37 @@ fn the_candidate_is_chosen_as_a_native_hevc_decoder() {
     assert_eq!(descriptor.name, "hevc-v4l2-stateless");
     assert_eq!(descriptor.backend, styx_codec_api::Backend::Native);
 }
+
+#[test]
+fn hevc_decoder_accepts_nc12_output_format() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut decoder = decoder(&state);
+    decoder.set_parameter_sets(STREAM).unwrap();
+    let au = idr_access_unit();
+    let (w, h) = (320u32, 240u32);
+    let aligned_w = (w as usize).next_multiple_of(128);
+    let aligned_h = (h as usize).next_multiple_of(16);
+    let nc12_len = aligned_w * aligned_h * 3 / 2;
+    let pool = pool(nc12_len);
+    let in_fmt = MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).unwrap());
+    let in_layout = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).unwrap();
+    let mut input = pool
+        .acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layout))
+        .unwrap();
+    input.write().unwrap().bytes()[..au.len()].copy_from_slice(&au);
+
+    let out_fmt =
+        MediaFormat::with_defaults(styx_block::decoder::NC12, Resolution::new(w, h).unwrap());
+    let out_layout = Layouts::new(&[PlaneLayout::new(0, aligned_w, nc12_len)]).unwrap();
+    let mut output = pool
+        .acquire_at(1, FrameEntry::new(1, 0, out_fmt, out_layout))
+        .unwrap();
+
+    decoder.decode(&input, &mut output).unwrap();
+    let state = state.lock().unwrap();
+    let setup = item(&state.jobs[0], TAG_SETUP);
+    assert_eq!(word(setup, 0), sys::PIX_FMT_HEVC_SLICE);
+    assert_eq!((word(setup, 1), word(setup, 2)), (w, h));
+    assert_eq!(word(setup, 3), styx_block::decoder::NC12.to_u32());
+    assert_eq!(word(setup, 4), 1);
+}
