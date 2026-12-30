@@ -29,7 +29,7 @@ use lemnos_linux_stream::LinuxStreams;
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
 use styx_format::{ChromaSubsampling, FourCc, PackedChannelOrder, PlaneGeometry, Storage};
 use styx_frame::{BufferMemory, BufferSize, CpuRead, FdMemory, FrameLease, FramePool, MemoryKind};
-use styx_lemnos::{Client, DeviceEntry, FrameStream};
+use styx_lemnos::{Client, DeviceEntry, DeviceHealth, FrameStream};
 
 use crate::layout::{self, Filter};
 
@@ -70,15 +70,17 @@ pub struct Stats {
 }
 
 /// Capability preference rank for an `image.scaler/1` or `image.convert/1` device.
-/// Higher values are preferred: `rga3` (30) > `rga2`/`rga` (20) > `k230-gsdma`/`gsdma` (15) > other (10).
+/// Higher values are preferred: `rga3` (30) > `rga` (25) > `rga2` (20) > `k230-gsdma`/`gsdma` (15) > other (10).
 #[must_use]
 pub fn rank_device_entry(name: &str, driver: &str) -> u32 {
     let n = name.to_ascii_lowercase();
     let d = driver.to_ascii_lowercase();
     if n.contains("rga3") || d.contains("rga3") {
         30
-    } else if n.contains("rga2") || d.contains("rga2") || n.contains("rga") || d.contains("rga") {
+    } else if n.contains("rga2") || d.contains("rga2") {
         20
+    } else if n.contains("rga") || d.contains("rga") {
+        25
     } else if n.contains("gsdma") || d.contains("gsdma") || n.contains("k230") || d.contains("k230")
     {
         15
@@ -87,20 +89,26 @@ pub fn rank_device_entry(name: &str, driver: &str) -> u32 {
     }
 }
 
-/// Lists all devices advertising `tag`, sorted by [`rank_device_entry`] descending (then index).
-fn ranked_devices(client: &Client, tag: &str) -> Result<Vec<DeviceEntry>, CodecError> {
-    let mut devices: Vec<DeviceEntry> = client
-        .list()
-        .map_err(unavailable)?
+/// Filters out `Degraded` entries and entries missing `tag`, then sorts by [`rank_device_entry`]
+/// descending (then device index ascending).
+fn rank_and_filter_devices(devices: Vec<DeviceEntry>, tag: &str) -> Vec<DeviceEntry> {
+    let mut filtered: Vec<DeviceEntry> = devices
         .into_iter()
-        .filter(|d| d.tags.iter().any(|t| t == tag))
+        .filter(|d| d.health != DeviceHealth::Degraded && d.tags.iter().any(|t| t == tag))
         .collect();
-    devices.sort_by(|a, b| {
+    filtered.sort_by(|a, b| {
         rank_device_entry(&b.name, &b.driver)
             .cmp(&rank_device_entry(&a.name, &a.driver))
             .then_with(|| a.index.cmp(&b.index))
     });
-    Ok(devices)
+    filtered
+}
+
+/// Lists all healthy (non-degraded) devices advertising `tag`, sorted by [`rank_device_entry`]
+/// descending (then index).
+fn ranked_devices(client: &Client, tag: &str) -> Result<Vec<DeviceEntry>, CodecError> {
+    let devices = client.list().map_err(unavailable)?;
+    Ok(rank_and_filter_devices(devices, tag))
 }
 
 /// The descriptor of the hardware scaler converter for `code` to `code`.
@@ -464,11 +472,24 @@ impl Lemnos {
                 }
             };
             let mut takes = false;
+            let mut probe_err = None;
             for index in 0..count {
-                if ImageScaler::format(&mut scaler, index).map_err(status)? == want {
-                    takes = true;
-                    break;
+                match ImageScaler::format(&mut scaler, index) {
+                    Ok(fmt) => {
+                        if fmt == want {
+                            takes = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        probe_err = Some(status(e));
+                        break;
+                    }
                 }
+            }
+            if let Some(err) = probe_err {
+                last_err = Some(err);
+                continue;
             }
             if !takes {
                 last_err = Some(CodecError::Unavailable(format!(
@@ -707,12 +728,24 @@ impl LemnosConvert {
                 }
             };
             let mut takes = false;
+            let mut probe_err = None;
             for index in 0..count {
-                let pair = ImageConvert::conversion(&mut conv, index).map_err(convert_status)?;
-                if pair.from == want_in && pair.to == want_out {
-                    takes = true;
-                    break;
+                match ImageConvert::conversion(&mut conv, index) {
+                    Ok(pair) => {
+                        if pair.from == want_in && pair.to == want_out {
+                            takes = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        probe_err = Some(convert_status(e));
+                        break;
+                    }
                 }
+            }
+            if let Some(err) = probe_err {
+                last_err = Some(err);
+                continue;
             }
             if !takes {
                 last_err = Some(CodecError::Unavailable(format!(
@@ -1012,10 +1045,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ranks_rga3_over_rga2_over_gsdma_over_other() {
-        assert!(rank_device_entry("rga3", "rockchip-rga") > rank_device_entry("rga2", "rockchip-rga"));
-        assert!(rank_device_entry("rga2_core0", "rga") > rank_device_entry("gsdma0", "k230-gsdma"));
+    fn ranks_rga3_over_rga_over_rga2_over_gsdma_over_other() {
+        assert!(rank_device_entry("rga3", "rockchip-rga") > rank_device_entry("rga", "rga"));
+        assert!(rank_device_entry("rga", "rockchip-rga") > rank_device_entry("rga2", "rockchip-rga"));
+        assert!(rank_device_entry("rga2_core0", "rga2") > rank_device_entry("gsdma0", "k230-gsdma"));
         assert!(rank_device_entry("k230-gsdma", "platform") > rank_device_entry("scaler0", "sim"));
+    }
+
+    #[test]
+    fn skips_degraded_and_ranks_rga3_rga_rga2() {
+        let make = |index: u32, name: &str, driver: &str, health: DeviceHealth| DeviceEntry {
+            index,
+            name: name.to_string(),
+            driver: driver.to_string(),
+            tags: vec![IMAGE_SCALER_TAG.to_string()],
+            state: styx_lemnos::DeviceState::Running,
+            health,
+            reason: String::new(),
+            link: None,
+            jobs: Vec::new(),
+            refusal: styx_lemnos::Refusal::default(),
+        };
+        let ranked = rank_and_filter_devices(
+            vec![
+                make(0, "rga3", "rockchip-rga", DeviceHealth::Degraded),
+                make(1, "rga2", "rockchip-rga2", DeviceHealth::Ok),
+                make(2, "rga", "rga-v4l2", DeviceHealth::Ok),
+                make(3, "gsdma0", "k230-gsdma", DeviceHealth::Ok),
+            ],
+            IMAGE_SCALER_TAG,
+        );
+        let names: Vec<&str> = ranked.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["rga", "rga2", "gsdma0"]);
     }
 
     #[test]

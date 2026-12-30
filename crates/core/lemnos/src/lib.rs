@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use lemnos_client::{
-    Client, DeviceEntry, FrameStream, HeldFrame, JobReason, StreamPlatform, follow,
+    Client, DeviceEntry, DeviceHealth, DeviceState, FrameStream, HeldFrame, JobReason, Refusal,
+    StreamPlatform, follow,
 };
 use lemnos_client::{FrameStart, Next, ProducerState, StartState, Waited};
 use lemnos_linux_stream::LinuxStreams;

@@ -121,6 +121,7 @@ pub fn rank_jpeg_node(sysfs_name: &str, driver: &str, card: &str) -> u32 {
 pub fn name_looks_like_jpeg_encoder(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.contains("vepu121")
+        || n.contains("vepu")
         || n.contains("hantro")
         || (n.contains("jpeg") && (n.contains("enc") || n.contains("vpu") || n.contains("codec")))
 }
@@ -1148,6 +1149,7 @@ mod tests {
                 > rank_jpeg_node("soc-jpeg-enc", "jpeg-enc", "jpeg encoder")
         );
         assert!(name_looks_like_jpeg_encoder("ff660000.video-codec-vepu121"));
+        assert!(name_looks_like_jpeg_encoder("rockchip,rk3568-vepu-enc"));
         assert!(name_looks_like_jpeg_encoder("hantro-vpu-enc"));
         assert!(name_looks_like_jpeg_encoder("jpeg-enc"));
         assert!(!name_looks_like_jpeg_encoder("imx415 1-001a"));
