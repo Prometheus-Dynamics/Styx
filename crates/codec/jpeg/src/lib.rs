@@ -18,6 +18,7 @@
 mod codec;
 mod encoder;
 mod entropy;
+mod pool;
 mod tables;
 
 pub use codec::{INPUTS, StyxJpegEncoder, candidate, descriptor};

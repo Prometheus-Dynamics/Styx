@@ -114,11 +114,36 @@ impl MbCode {
         thr: &[u16; 16],
         i16: bool,
     ) {
+        self.code_luma_raw(
+            from(src, xy),
+            src.w,
+            pred,
+            pred_stride,
+            qp,
+            q,
+            thr,
+            i16,
+        );
+    }
+
+    /// Raw-slice variant of [`Self::code_luma`] for zero-copy row-slice encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code_luma_raw(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        qp: u8,
+        q: &Quant4,
+        thr: &[u16; 16],
+        i16: bool,
+    ) {
         let mut dc = [0i32; 16];
         let mut rmasks = [0u16; 16];
         h264::residual_quant_masks_thr(
-            from(src, xy),
-            src.w,
+            src,
+            src_stride,
             pred,
             pred_stride,
             (4, 4),
@@ -193,14 +218,35 @@ impl MbCode {
         thr: &[u16; 16],
         intra: bool,
     ) {
+        self.code_chroma_raw(
+            [(from(src[0], xy), src[0].w), (from(src[1], xy), src[1].w)],
+            pred,
+            qpc,
+            q,
+            thr,
+            intra,
+        );
+    }
+
+    /// Raw-slice variant of [`Self::code_chroma`] for zero-copy row-slice encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code_chroma_raw(
+        &mut self,
+        src: [(&[u8], usize); 2],
+        pred: [&[u8; 64]; 2],
+        qpc: u8,
+        q: &Quant4,
+        thr: &[u16; 16],
+        intra: bool,
+    ) {
         let (mut any_dc, mut ac_or) = (false, 0u16);
         for c in 0..2 {
             let mut dc = [0i32; 4];
             let mut rmasks = [0u16; 4];
             let ac = &mut self.chroma_ac[c];
             h264::residual_quant_masks_thr(
-                from(src[c], xy),
-                src[c].w,
+                src[c].0,
+                src[c].1,
                 pred[c],
                 8,
                 (2, 2),
@@ -246,24 +292,37 @@ impl MbCode {
         sc: &[i32; 16],
         i16: bool,
     ) {
+        let w = rec.w;
+        self.recon_luma_raw(from_mut(rec, xy), w, pred, pred_stride, qp, sc, i16);
+    }
+
+    /// Raw-slice variant of [`Self::recon_luma`] for zero-copy disjoint row-band writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn recon_luma_raw(
+        &self,
+        rec: &mut [u8],
+        rec_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        qp: u8,
+        sc: &[i32; 16],
+        i16: bool,
+    ) {
         if !i16 && self.cbp_luma == 0 {
-            let w = rec.w;
             for r in 0..16 {
-                rec.data[(xy.1 + r) * w + xy.0..][..16]
-                    .copy_from_slice(&pred[r * pred_stride..][..16]);
+                rec[r * rec_stride..][..16].copy_from_slice(&pred[r * pred_stride..][..16]);
             }
             return;
         }
         let dc = i16.then(|| dequant_luma_dc(&self.luma_dc, qp));
-        let w = rec.w;
         h264::recon(
             &self.luma,
             sc,
             dc.as_ref().map(|d| &d[..]),
             pred,
             pred_stride,
-            from_mut(rec, xy),
-            w,
+            rec,
+            rec_stride,
             (4, 4),
         );
     }
@@ -277,23 +336,42 @@ impl MbCode {
         qpc: u8,
         sc: &[i32; 16],
     ) {
+        let [u, v] = rec;
+        let (uw, vw) = (u.w, v.w);
+        self.recon_chroma_raw(
+            [(from_mut(u, xy), uw), (from_mut(v, xy), vw)],
+            pred,
+            qpc,
+            sc,
+        );
+    }
+
+    /// Raw-slice variant of [`Self::recon_chroma`] for zero-copy disjoint row-band writes.
+    pub(super) fn recon_chroma_raw(
+        &self,
+        rec: [(&mut [u8], usize); 2],
+        pred: [&[u8; 64]; 2],
+        qpc: u8,
+        sc: &[i32; 16],
+    ) {
         if self.cbp_chroma == 0 {
-            for (c, plane) in rec.into_iter().enumerate() {
-                plane.put(xy.0, xy.1, 8, pred[c]);
+            for (c, (dst, stride)) in rec.into_iter().enumerate() {
+                for r in 0..8 {
+                    dst[r * stride..][..8].copy_from_slice(&pred[c][r * 8..][..8]);
+                }
             }
             return;
         }
-        for (c, plane) in rec.into_iter().enumerate() {
+        for (c, (dst, stride)) in rec.into_iter().enumerate() {
             let dc = dequant_chroma_dc(&self.chroma_dc[c], qpc);
-            let w = plane.w;
             h264::recon(
                 &self.chroma_ac[c],
                 sc,
                 Some(&dc),
                 pred[c],
                 8,
-                from_mut(plane, xy),
-                w,
+                dst,
+                stride,
                 (2, 2),
             );
         }
@@ -318,6 +396,13 @@ impl Counts {
             chroma: [vec![0; mb_w * mb_h * 4], vec![0; mb_w * mb_h * 4]],
             mb_w,
         }
+    }
+
+    pub(super) fn resize(&mut self, (mb_w, mb_h): (usize, usize)) {
+        self.mb_w = mb_w;
+        self.luma.resize(mb_w * mb_h * 16, 0);
+        self.chroma[0].resize(mb_w * mb_h * 4, 0);
+        self.chroma[1].resize(mb_w * mb_h * 4, 0);
     }
 
     /// nC for the luma block at (`x`, `y`) in 4x4 blocks.

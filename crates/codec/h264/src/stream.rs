@@ -7,6 +7,8 @@
 //! The decoder's reconstruction is kept bit for bit (no deblocking, so reference pictures are
 //! exactly what a decoder holds), and a steady stream of one size allocates nothing.
 
+use std::sync::Mutex;
+
 use styx_codec_api::CodecError;
 use styx_simd::h264::{Quant4, SadFn};
 
@@ -14,6 +16,7 @@ use crate::bits::{Bits, nal};
 use crate::headers;
 use crate::mb::{Counts, MbCode, write_residual};
 use crate::picture::{self, I16_DC, I16_HORIZONTAL, I16_VERTICAL, Picture};
+use crate::pool::Pool;
 use crate::rate::RateControl;
 pub use crate::rate::RateTarget;
 use crate::subpel;
@@ -158,6 +161,15 @@ struct Motion {
     ref_idx: i8,
 }
 
+/// Reusable per-worker scratch buffers for slice-parallel encoding (zero per-frame allocs).
+#[derive(Debug, Default)]
+struct SliceWorker {
+    counts: Counts,
+    motion: Vec<Motion>,
+    code: Box<MbCode>,
+    bits: Bits,
+}
+
 /// The encoder: settings, the pictures (source copy, the one being coded, the reference)
 /// and the per-picture state, all kept between pictures.
 #[derive(Debug)]
@@ -182,6 +194,12 @@ pub struct StyxH264 {
     counts: Counts,
     code: Box<MbCode>,
     bits: Bits,
+    /// Persistent worker thread pool reused for both `HalfPel::build_mt_pool` and `encode_slices_mt`.
+    pool: Option<Pool>,
+    /// Reusable per-worker scratch buffers for `encode_slices_mt`.
+    slice_workers: Vec<Mutex<SliceWorker>>,
+    /// Reusable per-worker scratch buffers for `HalfPel::build_mt_pool`.
+    half_scratch: Vec<Mutex<subpel::BuildScratch>>,
     since_key: u32,
     frame_num: u32,
     idr_id: u32,
@@ -236,6 +254,9 @@ impl StyxH264 {
             counts: Counts::default(),
             code: Box::default(),
             bits: Bits::default(),
+            pool: None,
+            slice_workers: Vec::new(),
+            half_scratch: Vec::new(),
             since_key: 0,
             frame_num: 0,
             idr_id: 0,
@@ -362,8 +383,31 @@ impl StyxH264 {
             self.threads
         }
         .min(self.mbs.1);
-        if !idr && self.subpel {
-            self.half.build_mt(&self.reference.y, eff_threads);
+        if eff_threads > 1 {
+            let need_helpers = eff_threads.saturating_sub(1);
+            if self
+                .pool
+                .as_ref()
+                .is_none_or(|p| p.helpers() < need_helpers)
+            {
+                self.pool = Some(Pool::new(need_helpers));
+            }
+            let pool = self.pool.as_ref().expect("pool initialized");
+            let max_threads = pool.helpers() + 1;
+            while self.half_scratch.len() < max_threads {
+                self.half_scratch
+                    .push(Mutex::new(subpel::BuildScratch::default()));
+            }
+            while self.slice_workers.len() < max_threads {
+                self.slice_workers
+                    .push(Mutex::new(SliceWorker::default()));
+            }
+            if !idr && self.subpel {
+                self.half
+                    .build_mt_pool(&self.reference.y, eff_threads, pool, &self.half_scratch);
+            }
+        } else if !idr && self.subpel {
+            self.half.build(&self.reference.y);
         }
         if eff_threads > 1 && self.mbs.1 >= eff_threads * 2 {
             self.encode_slices_mt(idr, idr_id, eff_threads, out);
@@ -443,9 +487,18 @@ impl StyxH264 {
         }
     }
 
-    fn encode_slices_mt(&mut self, idr: bool, idr_id: Option<u32>, n_threads: usize, out: &mut Vec<u8>) {
+    fn encode_slices_mt(
+        &mut self,
+        idr: bool,
+        idr_id: Option<u32>,
+        n_threads: usize,
+        out: &mut Vec<u8>,
+    ) {
         let (mb_w, mb_h) = self.mbs;
-        let chunk = mb_h.div_ceil(n_threads);
+        let pool = self.pool.as_ref().expect("pool initialized");
+        let n_active = n_threads.min(pool.helpers() + 1).min(self.slice_workers.len());
+        let chunk = mb_h.div_ceil(n_active);
+        let n_slices = mb_h.div_ceil(chunk);
         let fp = FrameParams::new(self.qp);
         let fp_ref = &fp;
         let qp = self.qp;
@@ -455,113 +508,550 @@ impl StyxH264 {
         let reference = &self.reference;
         let half = &self.half;
         let hints = &self.hints;
+        let y_stride = self.cur.y.w;
+        let c_stride = self.cur.u.w;
+        let slice_workers = &self.slice_workers;
 
-        let slice_results: Vec<(usize, usize, Picture, Vec<u8>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let y0 = t * chunk;
-                if y0 >= mb_h {
-                    break;
-                }
-                let y1 = (y0 + chunk).min(mb_h);
-                let slice_h = y1 - y0;
-                handles.push(scope.spawn(move || {
-                    let mut slice_src = Picture::new((mb_w, slice_h));
-                    let row_off_y = y0 * 16 * src.y.w;
-                    let row_len_y = slice_h * 16 * src.y.w;
-                    slice_src
-                        .y
-                        .data
-                        .copy_from_slice(&src.y.data[row_off_y..row_off_y + row_len_y]);
-                    let row_off_c = y0 * 8 * src.u.w;
-                    let row_len_c = slice_h * 8 * src.u.w;
-                    slice_src
-                        .u
-                        .data
-                        .copy_from_slice(&src.u.data[row_off_c..row_off_c + row_len_c]);
-                    slice_src
-                        .v
-                        .data
-                        .copy_from_slice(&src.v.data[row_off_c..row_off_c + row_len_c]);
+        // Disjoint mutable row bands straight into `self.cur` (zero `Picture::new` / `memcpy`).
+        let cur_y_bands: Vec<Mutex<&mut [u8]>> = self
+            .cur
+            .y
+            .data
+            .chunks_mut(chunk * 16 * y_stride)
+            .map(Mutex::new)
+            .collect();
+        let cur_u_bands: Vec<Mutex<&mut [u8]>> = self
+            .cur
+            .u
+            .data
+            .chunks_mut(chunk * 8 * c_stride)
+            .map(Mutex::new)
+            .collect();
+        let cur_v_bands: Vec<Mutex<&mut [u8]>> = self
+            .cur
+            .v
+            .data
+            .chunks_mut(chunk * 8 * c_stride)
+            .map(Mutex::new)
+            .collect();
 
-                    let mut worker = StyxH264 {
-                        qp,
-                        base_qp: qp,
-                        rate: None,
-                        keyframe_interval: 1,
-                        size: (mb_w * 16, slice_h * 16),
-                        mbs: (mb_w, slice_h),
-                        src: slice_src,
-                        cur: Picture::new((mb_w, slice_h)),
-                        reference: Picture::default(),
-                        motion: vec![Motion::default(); mb_w * slice_h],
-                        half: subpel::HalfPel::default(),
-                        subpel,
-                        hints: Vec::new(),
-                        counts: Counts::new((mb_w, slice_h)),
-                        code: Box::default(),
-                        bits: Bits::default(),
-                        since_key: 0,
-                        frame_num,
-                        idr_id: 0,
-                        force_key: false,
-                        threads: 1,
-                    };
-                    worker.bits.clear();
-                    headers::slice_header_at(
-                        &mut worker.bits,
-                        (y0 * mb_w) as u32,
-                        idr_id,
-                        frame_num,
-                        qp,
-                    );
-                    let mut skip_run = 0u32;
-                    for ly in 0..slice_h {
-                        for mbx in 0..mb_w {
-                            if idr {
-                                worker.intra_mb((mbx, ly), None, fp_ref);
-                            } else {
-                                worker.p_mb_ext(
-                                    (mbx, ly),
-                                    y0 + ly,
-                                    reference,
-                                    half,
-                                    hints,
-                                    &mut skip_run,
-                                    fp_ref,
-                                );
-                            }
+        pool.run(n_slices, &|t| {
+            let y0 = t * chunk;
+            let y1 = (y0 + chunk).min(mb_h);
+            let slice_h = y1 - y0;
+            let mut ws_guard = slice_workers[t].lock().unwrap_or_else(|e| e.into_inner());
+            let ws = &mut *ws_guard;
+            let mut cur_y = cur_y_bands[t].lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur_u = cur_u_bands[t].lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur_v = cur_v_bands[t].lock().unwrap_or_else(|e| e.into_inner());
+
+            ws.counts.resize((mb_w, slice_h));
+            ws.motion.resize(mb_w * slice_h, Motion::default());
+            ws.bits.clear();
+            headers::slice_header_at(&mut ws.bits, (y0 * mb_w) as u32, idr_id, frame_num, qp);
+            let mut skip_run = 0u32;
+
+            let neighbour = |motion: &[Motion], x: isize, y: isize| -> Option<Motion> {
+                let (w, h) = (mb_w as isize, slice_h as isize);
+                (x >= 0 && y >= 0 && x < w && y < h).then(|| motion[(y * w + x) as usize])
+            };
+            let best_intra16_raw = |cur_y_s: &[u8],
+                                    src_y_xy: (usize, usize),
+                                    at: (usize, usize),
+                                    pred: &mut [u8; 256],
+                                    limit: u32|
+             -> Option<(u8, u32)> {
+                let mut best: Option<(u8, u32)> = None;
+                let mut best_sad = limit;
+                let mut buf_b = [0u8; 256];
+                let mut best_buf: &mut [u8; 256] = pred;
+                let mut cand_buf: &mut [u8; 256] = &mut buf_b;
+                let mut swapped = false;
+                for mode in [I16_VERTICAL, I16_HORIZONTAL, I16_DC] {
+                    if picture::intra16_raw(cur_y_s, y_stride, at, mode, cand_buf) {
+                        let s = picture::sad16_limit(&src.y, src_y_xy, cand_buf, best_sad);
+                        if s < best_sad {
+                            best = Some((mode, s));
+                            best_sad = s;
+                            std::mem::swap(&mut best_buf, &mut cand_buf);
+                            swapped = !swapped;
                         }
                     }
-                    if skip_run > 0 {
-                        worker.bits.ue(skip_run);
+                }
+                if swapped {
+                    pred.copy_from_slice(&buf_b);
+                }
+                best
+            };
+            let intra_mb_raw = |ws: &mut SliceWorker,
+                                cur_y_s: &mut [u8],
+                                cur_u_s: &mut [u8],
+                                cur_v_s: &mut [u8],
+                                at: (usize, usize),
+                                src_xy: (usize, usize),
+                                src_cxy: (usize, usize),
+                                mode: u8,
+                                pred: &[u8; 256],
+                                skip_run: Option<&mut u32>| {
+                let (mut pu, mut pv) = ([0u8; 64], [0u8; 64]);
+                picture::chroma_dc_raw(cur_u_s, c_stride, at, &mut pu);
+                picture::chroma_dc_raw(cur_v_s, c_stride, at, &mut pv);
+                let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
+                let code = &mut ws.code;
+                code.code_luma_raw(
+                    &src.y.data[src_xy.1 * src.y.w + src_xy.0..],
+                    src.y.w,
+                    pred,
+                    16,
+                    fp_ref.qp,
+                    &fp_ref.q_y_intra,
+                    &fp_ref.thr_y_intra,
+                    true,
+                );
+                code.code_chroma_raw(
+                    [
+                        (&src.u.data[src_cxy.1 * src.u.w + src_cxy.0..], src.u.w),
+                        (&src.v.data[src_cxy.1 * src.v.w + src_cxy.0..], src.v.w),
+                    ],
+                    [&pu, &pv],
+                    fp_ref.qpc,
+                    &fp_ref.q_c_intra,
+                    &fp_ref.thr_c_intra,
+                    true,
+                );
+                code.recon_luma_raw(
+                    &mut cur_y_s[xy.1 * y_stride + xy.0..],
+                    y_stride,
+                    pred,
+                    16,
+                    fp_ref.qp,
+                    &fp_ref.sc_y,
+                    true,
+                );
+                code.recon_chroma_raw(
+                    [
+                        (&mut cur_u_s[cxy.1 * c_stride + cxy.0..], c_stride),
+                        (&mut cur_v_s[cxy.1 * c_stride + cxy.0..], c_stride),
+                    ],
+                    [&pu, &pv],
+                    fp_ref.qpc,
+                    &fp_ref.sc_c,
+                );
+                ws.counts.set(at, Some(code));
+                ws.motion[at.1 * mb_w + at.0] = Motion {
+                    mv: [0, 0],
+                    ref_idx: -1,
+                };
+                let mb_type = 1
+                    + u32::from(mode)
+                    + 4 * u32::from(code.cbp_chroma)
+                    + if code.cbp_luma > 0 { 12 } else { 0 };
+                if let Some(run) = skip_run {
+                    ws.bits.ue(*run);
+                    *run = 0;
+                    ws.bits.ue(5 + mb_type);
+                } else {
+                    ws.bits.ue(mb_type);
+                }
+                ws.bits.ue(0); // intra_chroma_pred_mode: DC
+                ws.bits.se(0); // mb_qp_delta
+                write_residual(&mut ws.bits, code, &ws.counts, at, true);
+            };
+
+            for ly in 0..slice_h {
+                let gy = y0 + ly;
+                for mbx in 0..mb_w {
+                    let at = (mbx, ly);
+                    let src_xy = (mbx * 16, gy * 16);
+                    let src_cxy = (mbx * 8, gy * 8);
+                    if idr {
+                        let mut pred = [0u8; 256];
+                        let (mode, _) = best_intra16_raw(&cur_y, src_xy, at, &mut pred, u32::MAX)
+                            .expect("I16_DC is always valid");
+                        intra_mb_raw(
+                            ws,
+                            &mut cur_y,
+                            &mut cur_u,
+                            &mut cur_v,
+                            at,
+                            src_xy,
+                            src_cxy,
+                            mode,
+                            &pred,
+                            None,
+                        );
+                        continue;
                     }
-                    worker.bits.trailing();
-                    (y0, slice_h, worker.cur, worker.bits.bytes().to_vec())
-                }));
+
+                    // Predict MV / P_Skip strictly inside the slice.
+                    let (x, y) = (mbx as isize, ly as isize);
+                    let a = neighbour(&ws.motion, x - 1, y);
+                    let b = neighbour(&ws.motion, x, y - 1);
+                    let c = neighbour(&ws.motion, x + 1, y - 1)
+                        .or_else(|| neighbour(&ws.motion, x - 1, y - 1));
+                    let (mut pb, mut pc) = (b, c);
+                    if b.is_none() && c.is_none() && a.is_some() {
+                        (pb, pc) = (a, a);
+                    }
+                    let get = |n: Option<Motion>| {
+                        n.unwrap_or(Motion {
+                            mv: [0, 0],
+                            ref_idx: -1,
+                        })
+                    };
+                    let (ma, mb, mc) = (get(a), get(pb), get(pc));
+                    let refs = [ma.ref_idx == 0, mb.ref_idx == 0, mc.ref_idx == 0];
+                    let mvp = match refs {
+                        [true, false, false] => ma.mv,
+                        [false, true, false] => mb.mv,
+                        [false, false, true] => mc.mv,
+                        _ => [0, 1].map(|i| median(ma.mv[i], mb.mv[i], mc.mv[i])),
+                    };
+                    let zero = |n: Option<Motion>| n.is_some_and(|m| m.ref_idx == 0 && m.mv == [0, 0]);
+                    let skip_mv = if a.is_none() || b.is_none() || zero(a) || zero(b) {
+                        [0, 0]
+                    } else {
+                        mvp
+                    };
+
+                    let mut pred = ([0u8; 256], [0u8; 64], [0u8; 64]);
+                    let (xy, cxy) = ((mbx * 16, ly * 16), (mbx * 8, ly * 8));
+                    let at_i = ly * mb_w + mbx;
+                    let src_w = src.y.w;
+                    let ref_w = reference.y.w;
+                    let ref_h = reference.y.h;
+
+                    let skip_sad = {
+                        let rx = src_xy.0 as isize + (skip_mv[0] >> 2) as isize;
+                        let ry = src_xy.1 as isize + (skip_mv[1] >> 2) as isize;
+                        if skip_mv[0] & 3 == 0
+                            && skip_mv[1] & 3 == 0
+                            && rx >= 0
+                            && ry >= 0
+                            && rx + 16 <= ref_w as isize
+                            && ry + 16 <= ref_h as isize
+                        {
+                            // SAFETY: verified in-bounds 16x16 block in both `src.y` and `reference.y`.
+                            unsafe {
+                                (fp_ref.sad.sad16_limit)(
+                                    src.y.data.as_ptr().add(src_xy.1 * src_w + src_xy.0),
+                                    src_w,
+                                    reference
+                                        .y
+                                        .data
+                                        .as_ptr()
+                                        .add(ry as usize * ref_w + rx as usize),
+                                    ref_w,
+                                    u32::MAX,
+                                )
+                            }
+                        } else if subpel {
+                            half.sad_limit(&reference.y, &src.y, src_xy, skip_mv, u32::MAX)
+                        } else {
+                            u32::MAX
+                        }
+                    };
+                    let skip_seed = (skip_mv[0] & 3 == 0 && skip_mv[1] & 3 == 0).then(|| {
+                        let mv_cost =
+                            fp_ref.lambda * mv_bits(skip_mv[0] - mvp[0], skip_mv[1] - mvp[1]);
+                        (
+                            [skip_mv[0] >> 2, skip_mv[1] >> 2],
+                            skip_sad.saturating_add(mv_cost),
+                        )
+                    });
+
+                    let code_luma_s =
+                        |code: &mut MbCode, mv: [i32; 2], pred_y: &mut [u8; 256]| -> Option<usize> {
+                            if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+                                let sx = src_xy.0 as isize + (mv[0] >> 2) as isize;
+                                let sy = src_xy.1 as isize + (mv[1] >> 2) as isize;
+                                if sx >= 0
+                                    && sy >= 0
+                                    && sx as usize + 16 <= ref_w
+                                    && sy as usize + 16 <= ref_h
+                                {
+                                    let off = sy as usize * ref_w + sx as usize;
+                                    code.code_luma_raw(
+                                        &src.y.data[src_xy.1 * src_w + src_xy.0..],
+                                        src_w,
+                                        &reference.y.data[off..],
+                                        ref_w,
+                                        fp_ref.qp,
+                                        &fp_ref.q_y_inter,
+                                        &fp_ref.thr_y_inter,
+                                        false,
+                                    );
+                                    return Some(off);
+                                }
+                                picture::luma_mc(&reference.y, src_xy, mv, pred_y);
+                            } else {
+                                half.predict(&reference.y, src_xy, mv, pred_y);
+                            }
+                            code.code_luma_raw(
+                                &src.y.data[src_xy.1 * src_w + src_xy.0..],
+                                src_w,
+                                pred_y,
+                                16,
+                                fp_ref.qp,
+                                &fp_ref.q_y_inter,
+                                &fp_ref.thr_y_inter,
+                                false,
+                            );
+                            None
+                        };
+                    let code_chroma_s = |code: &mut MbCode,
+                                         mv: [i32; 2],
+                                         pred_u: &mut [u8; 64],
+                                         pred_v: &mut [u8; 64]| {
+                        picture::chroma_mc(&reference.u, src_cxy, mv, pred_u);
+                        picture::chroma_mc(&reference.v, src_cxy, mv, pred_v);
+                        code.code_chroma_raw(
+                            [
+                                (&src.u.data[src_cxy.1 * src.u.w + src_cxy.0..], src.u.w),
+                                (&src.v.data[src_cxy.1 * src.v.w + src_cxy.0..], src.v.w),
+                            ],
+                            [pred_u, pred_v],
+                            fp_ref.qpc,
+                            &fp_ref.q_c_inter,
+                            &fp_ref.thr_c_inter,
+                            false,
+                        );
+                    };
+
+                    let mut luma_ref = None;
+                    let mut chroma_done = false;
+                    let mut tried_skip_luma = false;
+                    let mut skip = false;
+                    if skip_sad < skip_sad_thresh(fp_ref.qp) {
+                        tried_skip_luma = true;
+                        luma_ref = code_luma_s(&mut ws.code, skip_mv, &mut pred.0);
+                        chroma_done = ws.code.cbp_luma == 0;
+                        if chroma_done {
+                            code_chroma_s(&mut ws.code, skip_mv, &mut pred.1, &mut pred.2);
+                        }
+                        skip = chroma_done && ws.code.cbp_chroma == 0;
+                    }
+                    let mv = if skip {
+                        skip_mv
+                    } else {
+                        // Whole-pel diamond search using direct `&src.y` pointer (zero copy).
+                        // SAFETY: `src_xy` is a valid macroblock inside `src.y`.
+                        let src_ptr =
+                            unsafe { src.y.data.as_ptr().add(src_xy.1 * src_w + src_xy.0) };
+                        let ref_base = reference.y.data.as_ptr();
+                        let sad16 = fp_ref.sad.sad16_limit;
+                        let cost = |d: [i32; 2], limit: u32| -> Option<u32> {
+                            let (rx, ry) = (src_xy.0 as i32 + d[0], src_xy.1 as i32 + d[1]);
+                            if rx < 0
+                                || ry < 0
+                                || rx + 16 > ref_w as i32
+                                || ry + 16 > ref_h as i32
+                                || d[1].abs() > 128
+                                || d[0].abs() > 512
+                            {
+                                return None;
+                            }
+                            let mv_cost =
+                                fp_ref.lambda * mv_bits(4 * d[0] - mvp[0], 4 * d[1] - mvp[1]);
+                            if mv_cost >= limit {
+                                return None;
+                            }
+                            // SAFETY: `(rx, ry)` verified in bounds.
+                            let sad = unsafe {
+                                sad16(
+                                    src_ptr,
+                                    src_w,
+                                    ref_base.add(ry as usize * ref_w + rx as usize),
+                                    ref_w,
+                                    limit - mv_cost,
+                                )
+                            };
+                            let total = sad.saturating_add(mv_cost);
+                            (total < limit).then_some(total)
+                        };
+                        let start = [(mvp[0] + 2) >> 2, (mvp[1] + 2) >> 2];
+                        let mut seen = [[0i32; 2]; 10];
+                        let mut n_seen = 1usize;
+                        let mut best = if let Some(s) = skip_seed {
+                            seen[0] = s.0;
+                            s
+                        } else {
+                            seen[0] = [0, 0];
+                            ([0, 0], cost([0, 0], u32::MAX).unwrap_or(u32::MAX))
+                        };
+                        let hint = hints.get(gy * mb_w + mbx).copied();
+                        let mut check_cand = |cand: [i32; 2]| {
+                            if seen[..n_seen].contains(&cand) {
+                                return;
+                            }
+                            seen[n_seen] = cand;
+                            n_seen += 1;
+                            if let Some(c) = cost(cand, best.1) {
+                                best = (cand, c);
+                            }
+                        };
+                        check_cand([0, 0]);
+                        check_cand(start);
+                        if let Some(h) = hint {
+                            check_cand(h);
+                        }
+                        for (dx, dy) in [(-1, 0), (0, -1), (1, -1), (0, 0), (1, 0), (0, 1)] {
+                            if let Some(m) = neighbour(&ws.motion, x + dx, y + dy)
+                                && m.ref_idx == 0
+                            {
+                                check_cand([m.mv[0] >> 2, m.mv[1] >> 2]);
+                            }
+                        }
+                        let steps: &[i32] = if best.0 == start && best.1 < 512 {
+                            &[4, 2, 1]
+                        } else {
+                            &[16, 8, 4, 2, 1]
+                        };
+                        let mut prev_centre = [i32::MAX, i32::MAX];
+                        for &step in steps {
+                            for _ in 0..16 {
+                                let centre = best.0;
+                                for d in [[step, 0], [-step, 0], [0, step], [0, -step]] {
+                                    let cand = [centre[0] + d[0], centre[1] + d[1]];
+                                    if cand == prev_centre {
+                                        continue;
+                                    }
+                                    if let Some(c) = cost(cand, best.1) {
+                                        best = (cand, c);
+                                    }
+                                }
+                                if best.0 == centre {
+                                    prev_centre = [i32::MAX, i32::MAX];
+                                    break;
+                                }
+                                prev_centre = centre;
+                            }
+                        }
+                        let (mut mv, mut best_cost) = ([best.0[0] * 4, best.0[1] * 4], best.1);
+                        if subpel {
+                            let (rmv, rcost) = half.refine(
+                                &reference.y,
+                                &src.y,
+                                src_xy,
+                                (mv, best_cost),
+                                mvp,
+                                fp_ref.lambda,
+                                &fp_ref.sad,
+                            );
+                            mv = rmv;
+                            best_cost = rcost;
+                        }
+                        let intra_bias = 8 * fp_ref.lambda;
+                        if best_cost > intra_bias {
+                            let mut ipred = [0u8; 256];
+                            if let Some((imode, _)) = best_intra16_raw(
+                                &cur_y,
+                                src_xy,
+                                at,
+                                &mut ipred,
+                                best_cost - intra_bias,
+                            ) {
+                                intra_mb_raw(
+                                    ws,
+                                    &mut cur_y,
+                                    &mut cur_u,
+                                    &mut cur_v,
+                                    at,
+                                    src_xy,
+                                    src_cxy,
+                                    imode,
+                                    &ipred,
+                                    Some(&mut skip_run),
+                                );
+                                continue;
+                            }
+                        }
+                        if mv != skip_mv || !tried_skip_luma {
+                            luma_ref = code_luma_s(&mut ws.code, mv, &mut pred.0);
+                            code_chroma_s(&mut ws.code, mv, &mut pred.1, &mut pred.2);
+                        } else if !chroma_done {
+                            code_chroma_s(&mut ws.code, skip_mv, &mut pred.1, &mut pred.2);
+                        }
+                        mv
+                    };
+                    if skip {
+                        if let Some(off) = luma_ref {
+                            for r in 0..16 {
+                                cur_y[(xy.1 + r) * y_stride + xy.0..][..16]
+                                    .copy_from_slice(&reference.y.data[off + r * ref_w..][..16]);
+                            }
+                        } else {
+                            picture::put_raw(&mut cur_y, y_stride, xy.0, xy.1, 16, &pred.0);
+                        }
+                        picture::put_raw(&mut cur_u, c_stride, cxy.0, cxy.1, 8, &pred.1);
+                        picture::put_raw(&mut cur_v, c_stride, cxy.0, cxy.1, 8, &pred.2);
+                        ws.counts.set(at, None);
+                        ws.motion[at_i] = Motion {
+                            mv: skip_mv,
+                            ref_idx: 0,
+                        };
+                        skip_run += 1;
+                        continue;
+                    }
+                    let code = &ws.code;
+                    if let Some(off) = luma_ref {
+                        code.recon_luma_raw(
+                            &mut cur_y[xy.1 * y_stride + xy.0..],
+                            y_stride,
+                            &reference.y.data[off..],
+                            ref_w,
+                            fp_ref.qp,
+                            &fp_ref.sc_y,
+                            false,
+                        );
+                    } else {
+                        code.recon_luma_raw(
+                            &mut cur_y[xy.1 * y_stride + xy.0..],
+                            y_stride,
+                            &pred.0,
+                            16,
+                            fp_ref.qp,
+                            &fp_ref.sc_y,
+                            false,
+                        );
+                    }
+                    code.recon_chroma_raw(
+                        [
+                            (&mut cur_u[cxy.1 * c_stride + cxy.0..], c_stride),
+                            (&mut cur_v[cxy.1 * c_stride + cxy.0..], c_stride),
+                        ],
+                        [&pred.1, &pred.2],
+                        fp_ref.qpc,
+                        &fp_ref.sc_c,
+                    );
+                    ws.counts.set(at, Some(code));
+                    ws.motion[at_i] = Motion { mv, ref_idx: 0 };
+                    ws.bits.ue(skip_run);
+                    skip_run = 0;
+                    ws.bits.ue(0); // mb_type: P_L0_16x16
+                    ws.bits.se(mv[0] - mvp[0]);
+                    ws.bits.se(mv[1] - mvp[1]);
+                    let cbp = usize::from(code.cbp_chroma << 4 | code.cbp_luma);
+                    ws.bits.ue(u32::from(tables::INTER_CBP_CODE[cbp]));
+                    if cbp > 0 {
+                        ws.bits.se(0); // mb_qp_delta
+                        write_residual(&mut ws.bits, code, &ws.counts, at, false);
+                    }
+                }
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("h264 slice worker"))
-                .collect()
+            if skip_run > 0 {
+                ws.bits.ue(skip_run);
+            }
+            ws.bits.trailing();
         });
 
-        for (y0, slice_h, cur_slice, bytes) in slice_results {
-            let row_off_y = y0 * 16 * self.cur.y.w;
-            let row_len_y = slice_h * 16 * self.cur.y.w;
-            self.cur.y.data[row_off_y..row_off_y + row_len_y]
-                .copy_from_slice(&cur_slice.y.data);
-            let row_off_c = y0 * 8 * self.cur.u.w;
-            let row_len_c = slice_h * 8 * self.cur.u.w;
-            self.cur.u.data[row_off_c..row_off_c + row_len_c]
-                .copy_from_slice(&cur_slice.u.data);
-            self.cur.v.data[row_off_c..row_off_c + row_len_c]
-                .copy_from_slice(&cur_slice.v.data);
+        for slot in &self.slice_workers[..n_slices] {
+            let ws = slot.lock().unwrap_or_else(|e| e.into_inner());
             nal(
                 out,
                 if idr { 3 } else { 2 },
                 if idr { 5 } else { 1 },
-                &bytes,
+                ws.bits.bytes(),
             );
         }
     }
@@ -1086,185 +1576,6 @@ impl StyxH264 {
                 &mut self.cur.y,
                 xy,
                 &self.reference.y.data[off..],
-                rw,
-                fp.qp,
-                &fp.sc_y,
-                false,
-            );
-        } else {
-            code.recon_luma(&mut self.cur.y, xy, &pred.0, 16, fp.qp, &fp.sc_y, false);
-        }
-        code.recon_chroma(
-            [&mut self.cur.u, &mut self.cur.v],
-            cxy,
-            [&pred.1, &pred.2],
-            fp.qpc,
-            &fp.sc_c,
-        );
-        self.counts.set(at, Some(code));
-        self.motion[at_i] = Motion { mv, ref_idx: 0 };
-        self.bits.ue(*skip_run);
-        *skip_run = 0;
-        self.bits.ue(0); // mb_type: P_L0_16x16
-        self.bits.se(mv[0] - mvp[0]);
-        self.bits.se(mv[1] - mvp[1]);
-        let cbp = usize::from(code.cbp_chroma << 4 | code.cbp_luma);
-        self.bits.ue(u32::from(tables::INTER_CBP_CODE[cbp]));
-        if cbp > 0 {
-            self.bits.se(0); // mb_qp_delta
-            write_residual(&mut self.bits, code, &self.counts, at, false);
-        }
-    }
-
-    /// Multi-slice P macroblock helper reading from shared full-frame `reference`/`half`/`hints`
-    /// while keeping all intra, MV, P_Skip, and CAVLC `nC` state strictly inside the local slice.
-    #[allow(clippy::too_many_arguments)]
-    fn p_mb_ext(
-        &mut self,
-        at: (usize, usize),
-        ref_y: usize,
-        reference: &Picture,
-        half: &subpel::HalfPel,
-        hints: &[[i32; 2]],
-        skip_run: &mut u32,
-        fp: &FrameParams,
-    ) {
-        let (mvp, skip_mv) = self.predict_mv(at);
-        let mut pred = ([0u8; 256], [0u8; 64], [0u8; 64]);
-        let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
-        let ref_xy = (at.0 * 16, ref_y * 16);
-        let ref_cxy = (at.0 * 8, ref_y * 8);
-        let at_i = at.1 * self.mbs.0 + at.0;
-
-        let code_luma_ext = |this: &mut Self, mv: [i32; 2], pred_y: &mut [u8; 256]| -> Option<usize> {
-            if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
-                let sx = ref_xy.0 as isize + (mv[0] >> 2) as isize;
-                let sy = ref_xy.1 as isize + (mv[1] >> 2) as isize;
-                let rw = reference.y.w;
-                if sx >= 0 && sy >= 0 && sx as usize + 16 <= rw && sy as usize + 16 <= reference.y.h {
-                    let off = sy as usize * rw + sx as usize;
-                    this.code.code_luma(
-                        &this.src.y,
-                        xy,
-                        &reference.y.data[off..],
-                        rw,
-                        fp.qp,
-                        &fp.q_y_inter,
-                        &fp.thr_y_inter,
-                        false,
-                    );
-                    return Some(off);
-                }
-                picture::luma_mc(&reference.y, ref_xy, mv, pred_y);
-            } else {
-                half.predict(&reference.y, ref_xy, mv, pred_y);
-            }
-            this.code.code_luma(
-                &this.src.y,
-                xy,
-                pred_y,
-                16,
-                fp.qp,
-                &fp.q_y_inter,
-                &fp.thr_y_inter,
-                false,
-            );
-            None
-        };
-        let code_chroma_ext =
-            |this: &mut Self, mv: [i32; 2], pred_u: &mut [u8; 64], pred_v: &mut [u8; 64]| {
-                picture::chroma_mc(&reference.u, ref_cxy, mv, pred_u);
-                picture::chroma_mc(&reference.v, ref_cxy, mv, pred_v);
-                this.code.code_chroma(
-                    [&this.src.u, &this.src.v],
-                    cxy,
-                    [pred_u, pred_v],
-                    fp.qpc,
-                    &fp.q_c_inter,
-                    &fp.thr_c_inter,
-                    false,
-                );
-            };
-
-        let skip_sad = self.sad_at_mv(at, ref_y, reference, half, skip_mv, &fp.sad);
-        let skip_seed = (skip_mv[0] & 3 == 0 && skip_mv[1] & 3 == 0).then(|| {
-            let mv_cost = fp.lambda * mv_bits(skip_mv[0] - mvp[0], skip_mv[1] - mvp[1]);
-            ([skip_mv[0] >> 2, skip_mv[1] >> 2], skip_sad.saturating_add(mv_cost))
-        });
-        let mut luma_ref = None;
-        let mut chroma_done = false;
-        let mut tried_skip_luma = false;
-        let mut skip = false;
-        if skip_sad < skip_sad_thresh(fp.qp) {
-            tried_skip_luma = true;
-            luma_ref = code_luma_ext(self, skip_mv, &mut pred.0);
-            chroma_done = self.code.cbp_luma == 0;
-            if chroma_done {
-                code_chroma_ext(self, skip_mv, &mut pred.1, &mut pred.2);
-            }
-            skip = chroma_done && self.code.cbp_chroma == 0;
-        }
-        let mv = if skip {
-            skip_mv
-        } else {
-            let (mut mv, mut cost) =
-                self.search_seeded(at, ref_y, reference, hints, mvp, fp.lambda, &fp.sad, skip_seed);
-            if self.subpel {
-                // `half.refine` checks `src` at `(xy.0, xy.1)` and `ref` at `(ref_xy.0, ref_xy.1)`.
-                // For slice `ref_y != at.1`, adjust the seed MV relative to slice origin only if
-                // needed; using `self.src.y` offset safely:
-                let rel_mv = [mv[0], mv[1] + ((ref_y as i32 - at.1 as i32) * 64)];
-                let rel_mvp = [mvp[0], mvp[1] + ((ref_y as i32 - at.1 as i32) * 64)];
-                let (rmv, rcost) = half.refine(&reference.y, &self.src.y, xy, (rel_mv, cost), rel_mvp, fp.lambda, &fp.sad);
-                mv = [rmv[0], rmv[1] - ((ref_y as i32 - at.1 as i32) * 64)];
-                cost = rcost;
-            }
-            let intra_bias = 8 * fp.lambda;
-            if cost > intra_bias {
-                let mut ipred = [0u8; 256];
-                if let Some((imode, _)) =
-                    self.best_intra16_limit(at, &mut ipred, cost - intra_bias)
-                {
-                    self.intra_mb_with_pred(at, imode, &ipred, Some(skip_run), fp);
-                    return;
-                }
-            }
-            if mv != skip_mv || !tried_skip_luma {
-                luma_ref = code_luma_ext(self, mv, &mut pred.0);
-                code_chroma_ext(self, mv, &mut pred.1, &mut pred.2);
-            } else if !chroma_done {
-                code_chroma_ext(self, skip_mv, &mut pred.1, &mut pred.2);
-            }
-            mv
-        };
-        if skip {
-            if let Some(off) = luma_ref {
-                let rw = reference.y.w;
-                let cw = self.cur.y.w;
-                for r in 0..16 {
-                    self.cur.y.data[(xy.1 + r) * cw + xy.0..][..16]
-                        .copy_from_slice(&reference.y.data[off + r * rw..][..16]);
-                }
-            } else {
-                self.cur.y.put(xy.0, xy.1, 16, &pred.0);
-            }
-            self.cur.u.put(cxy.0, cxy.1, 8, &pred.1);
-            self.cur.v.put(cxy.0, cxy.1, 8, &pred.2);
-            self.counts.set(at, None);
-            self.motion[at_i] = Motion {
-                mv: skip_mv,
-                ref_idx: 0,
-            };
-            *skip_run += 1;
-            return;
-        }
-        let code = &mut self.code;
-        if let Some(off) = luma_ref {
-            let rw = reference.y.w;
-            code.recon_luma(
-                &mut self.cur.y,
-                xy,
-                &reference.y.data[off..],
                 rw,
                 fp.qp,
                 &fp.sc_y,

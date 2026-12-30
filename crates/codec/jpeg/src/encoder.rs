@@ -25,6 +25,7 @@ use styx_simd::jpeg::{
 use styx_simd::{ColorLayout, SimdBackend};
 
 use crate::entropy::{BitScratch, BitWriter, ByteSink, Fixed, HuffCodes};
+use crate::pool::Pool;
 use crate::tables::{HUFF, ZIGZAG, quant_tables};
 
 /// Planar pixels to encode. Each plane holds its rows `stride` bytes apart; chroma of 4:2:0 is
@@ -215,6 +216,43 @@ impl CoefficientGrid {
     }
 }
 
+/// Reusable per-worker scratch buffers for band-parallel encoding (zero per-frame heap allocs).
+struct WorkerScratch {
+    strips: [Vec<u8>; 3],
+    coefs: [Vec<i16>; 3],
+    masks: [Vec<u64>; 3],
+    band_out: Vec<u8>,
+    bit_scratch: BitScratch,
+    luma_c: Vec<i16>,
+    luma_m: Vec<u64>,
+    cb_c: Vec<i16>,
+    cb_m: Vec<u64>,
+    cr_c: Vec<i16>,
+    cr_m: Vec<u64>,
+    rows_done: usize,
+    backend: SimdBackend,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            strips: Default::default(),
+            coefs: Default::default(),
+            masks: Default::default(),
+            band_out: Vec::new(),
+            bit_scratch: BitScratch::new(),
+            luma_c: Vec::new(),
+            luma_m: Vec::new(),
+            cb_c: Vec::new(),
+            cb_m: Vec::new(),
+            cr_c: Vec::new(),
+            cr_m: Vec::new(),
+            rows_done: 0,
+            backend: SimdBackend::Scalar,
+        }
+    }
+}
+
 /// The encoder: its tables for one quality, and the strips and coefficients of one MCU row, kept
 /// between images.
 pub struct JpegEncoder {
@@ -233,6 +271,10 @@ pub struct JpegEncoder {
     masks: [Vec<u64>; 3],
     /// Reusable entropy byte buffer kept across frames (zero per-frame allocations).
     bit_scratch: BitScratch,
+    /// Persistent worker thread pool (created lazily when `threads != 1`).
+    pool: Option<Pool>,
+    /// Reusable per-worker scratch buffers indexed by worker id `0..n_threads`.
+    workers: Vec<std::sync::Mutex<WorkerScratch>>,
     /// Worker thread count (1: single-threaded; 0: one per CPU core).
     threads: usize,
     backend: SimdBackend,
@@ -282,6 +324,8 @@ impl JpegEncoder {
             coefs: Default::default(),
             masks: Default::default(),
             bit_scratch: BitScratch::new(),
+            pool: None,
+            workers: Vec::new(),
             threads: 1,
             backend: SimdBackend::Scalar,
         }
@@ -519,204 +563,166 @@ impl JpegEncoder {
         n_threads: usize,
         sink: &mut S,
     ) -> SimdBackend {
+        let need_helpers = n_threads.saturating_sub(1);
+        if self
+            .pool
+            .as_ref()
+            .is_none_or(|p| p.helpers() < need_helpers)
+        {
+            self.pool = Some(Pool::new(need_helpers));
+        }
+        let pool = self.pool.as_ref().expect("pool initialized");
+        let n_active = n_threads.min(pool.helpers() + 1);
+        let chunk = rows.div_ceil(n_active);
+        let n_bands = rows.div_ceil(chunk);
+        while self.workers.len() < n_bands {
+            self.workers
+                .push(std::sync::Mutex::new(WorkerScratch::new()));
+        }
+
         let quant_prep = &self.quant_prep;
         let huff = &self.huff;
+        let workers = &self.workers;
         let luma_coefs_len = pw * mcu;
         let luma_masks_len = bw * (mcu / 8);
         let chroma_coefs_len = cw * 8;
         let chroma_masks_len = cw / 8;
-        let chunk = rows.div_ceil(n_threads);
+        let with_restart = restart.is_some();
 
-        if restart.is_some() {
-            // Fully parallel standard JFIF DRI+RSTm encode: each thread runs DCT/quant and
-            // Huffman coding for its own band of MCU rows and emits RSTm markers at row ends.
-            let bands: Vec<(SimdBackend, Vec<u8>)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for t in 0..n_threads {
-                    let r0 = t * chunk;
-                    if r0 >= rows {
-                        break;
-                    }
-                    let r1 = (r0 + chunk).min(rows);
-                    handles.push(scope.spawn(move || {
-                        let mut strips = [
-                            vec![0u8; pw * mcu],
-                            if gray { Vec::new() } else { vec![0u8; cw * 8] },
-                            if gray { Vec::new() } else { vec![0u8; cw * 8] },
-                        ];
-                        let mut coefs = [
-                            vec![0i16; luma_coefs_len],
-                            if gray { Vec::new() } else { vec![0i16; chroma_coefs_len] },
-                            if gray { Vec::new() } else { vec![0i16; chroma_coefs_len] },
-                        ];
-                        let mut masks = [
-                            vec![0u64; luma_masks_len],
-                            if gray { Vec::new() } else { vec![0u64; chroma_masks_len] },
-                            if gray { Vec::new() } else { vec![0u64; chroma_masks_len] },
-                        ];
-                        let mut band_out = Vec::with_capacity((r1 - r0) * bw * 32);
-                        let mut bit_scratch = BitScratch::new();
-                        let mut preds = [0i16; 3];
-                        let mut backend = SimdBackend::Scalar;
-                        {
-                            let mut bits = BitWriter::new(&mut band_out, &mut bit_scratch);
-                            for row in r0..r1 {
-                                backend = dct_mcu_row(
-                                    input,
-                                    row,
-                                    pw,
-                                    cw,
-                                    bw,
-                                    mcu,
-                                    gray,
-                                    convert,
-                                    quant_prep,
-                                    &mut strips,
-                                    &mut coefs,
-                                    &mut masks,
-                                );
-                                let luma_band = BandCoefs {
-                                    coefs: &coefs[0],
-                                    masks: &masks[0],
-                                };
-                                let chroma = (!gray).then(|| {
-                                    [
-                                        BandCoefs {
-                                            coefs: &coefs[1],
-                                            masks: &masks[1],
-                                        },
-                                        BandCoefs {
-                                            coefs: &coefs[2],
-                                            masks: &masks[2],
-                                        },
-                                    ]
-                                });
-                                code_mcu_row_with_masks(
-                                    &mut bits, huff, &mut preds, luma_band, chroma, bw,
-                                );
-                                end_row(&mut bits, &mut preds, row, rows, true);
-                            }
-                            bits.flush();
-                        }
-                        (backend, band_out)
-                    }));
+        pool.run(n_bands, &|t| {
+            let r0 = t * chunk;
+            let r1 = (r0 + chunk).min(rows);
+            let nr = r1 - r0;
+            let mut ws = workers[t].lock().unwrap_or_else(|e| e.into_inner());
+            let w = &mut *ws;
+            w.strips[0].resize(pw * mcu, 0);
+            w.coefs[0].resize(luma_coefs_len, 0);
+            w.masks[0].resize(luma_masks_len, 0);
+            if !gray {
+                for c in 1..3 {
+                    w.strips[c].resize(cw * 8, 0);
+                    w.coefs[c].resize(chroma_coefs_len, 0);
+                    w.masks[c].resize(chroma_masks_len, 0);
                 }
-                handles.into_iter().map(|h| h.join().expect("jpeg worker")).collect()
-            });
+            }
+            w.rows_done = nr;
             let mut backend = SimdBackend::Scalar;
-            for (b, bytes) in bands {
-                backend = b;
-                sink.push_bytes(&bytes);
-            }
-            backend
-        } else {
-            // Byte-identical parallel DCT/quant mode: each thread transforms its band into
-            // per-row slices, then the calling thread runs Huffman coding sequentially.
-            struct BandData {
-                backend: SimdBackend,
-                rows: usize,
-                luma_c: Vec<i16>,
-                luma_m: Vec<u64>,
-                cb_c: Vec<i16>,
-                cb_m: Vec<u64>,
-                cr_c: Vec<i16>,
-                cr_m: Vec<u64>,
-            }
-            let bands: Vec<BandData> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for t in 0..n_threads {
-                    let r0 = t * chunk;
-                    if r0 >= rows {
-                        break;
-                    }
-                    let r1 = (r0 + chunk).min(rows);
-                    let nr = r1 - r0;
-                    handles.push(scope.spawn(move || {
-                        let mut strips = [
-                            vec![0u8; pw * mcu],
-                            if gray { Vec::new() } else { vec![0u8; cw * 8] },
-                            if gray { Vec::new() } else { vec![0u8; cw * 8] },
-                        ];
-                        let mut luma_c = vec![0i16; nr * luma_coefs_len];
-                        let mut luma_m = vec![0u64; nr * luma_masks_len];
-                        let mut cb_c = if gray { Vec::new() } else { vec![0i16; nr * chroma_coefs_len] };
-                        let mut cb_m = if gray { Vec::new() } else { vec![0u64; nr * chroma_masks_len] };
-                        let mut cr_c = if gray { Vec::new() } else { vec![0i16; nr * chroma_coefs_len] };
-                        let mut cr_m = if gray { Vec::new() } else { vec![0u64; nr * chroma_masks_len] };
-                        let mut row_c = [
-                            vec![0i16; luma_coefs_len],
-                            if gray { Vec::new() } else { vec![0i16; chroma_coefs_len] },
-                            if gray { Vec::new() } else { vec![0i16; chroma_coefs_len] },
-                        ];
-                        let mut row_m = [
-                            vec![0u64; luma_masks_len],
-                            if gray { Vec::new() } else { vec![0u64; chroma_masks_len] },
-                            if gray { Vec::new() } else { vec![0u64; chroma_masks_len] },
-                        ];
-                        let mut backend = SimdBackend::Scalar;
-                        for (i, row) in (r0..r1).enumerate() {
-                            backend = dct_mcu_row(
-                                input,
-                                row,
-                                pw,
-                                cw,
-                                bw,
-                                mcu,
-                                gray,
-                                convert,
-                                quant_prep,
-                                &mut strips,
-                                &mut row_c,
-                                &mut row_m,
-                            );
-                            luma_c[i * luma_coefs_len..(i + 1) * luma_coefs_len]
-                                .copy_from_slice(&row_c[0]);
-                            luma_m[i * luma_masks_len..(i + 1) * luma_masks_len]
-                                .copy_from_slice(&row_m[0]);
-                            if !gray {
-                                cb_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len]
-                                    .copy_from_slice(&row_c[1]);
-                                cb_m[i * chroma_masks_len..(i + 1) * chroma_masks_len]
-                                    .copy_from_slice(&row_m[1]);
-                                cr_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len]
-                                    .copy_from_slice(&row_c[2]);
-                                cr_m[i * chroma_masks_len..(i + 1) * chroma_masks_len]
-                                    .copy_from_slice(&row_m[2]);
-                            }
-                        }
-                        BandData {
-                            backend,
-                            rows: nr,
-                            luma_c,
-                            luma_m,
-                            cb_c,
-                            cb_m,
-                            cr_c,
-                            cr_m,
-                        }
-                    }));
+
+            if with_restart {
+                // Fully parallel standard JFIF DRI+RSTm encode into reusable per-worker buffers.
+                w.band_out.clear();
+                let est = nr * bw * 32;
+                if w.band_out.capacity() < est {
+                    w.band_out.reserve(est - w.band_out.capacity());
                 }
-                handles.into_iter().map(|h| h.join().expect("jpeg worker")).collect()
-            });
-            let mut backend = SimdBackend::Scalar;
-            let mut preds = [0i16; 3];
-            let mut bits = BitWriter::new(&mut *sink, &mut self.bit_scratch);
-            for band in &bands {
-                backend = band.backend;
-                for i in 0..band.rows {
+                let mut preds = [0i16; 3];
+                let mut bits = BitWriter::new(&mut w.band_out, &mut w.bit_scratch);
+                for row in r0..r1 {
+                    backend = dct_mcu_row(
+                        input,
+                        row,
+                        pw,
+                        cw,
+                        bw,
+                        mcu,
+                        gray,
+                        convert,
+                        quant_prep,
+                        &mut w.strips,
+                        &mut w.coefs,
+                        &mut w.masks,
+                    );
                     let luma_band = BandCoefs {
-                        coefs: &band.luma_c[i * luma_coefs_len..(i + 1) * luma_coefs_len],
-                        masks: &band.luma_m[i * luma_masks_len..(i + 1) * luma_masks_len],
+                        coefs: &w.coefs[0],
+                        masks: &w.masks[0],
                     };
                     let chroma = (!gray).then(|| {
                         [
                             BandCoefs {
-                                coefs: &band.cb_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len],
-                                masks: &band.cb_m[i * chroma_masks_len..(i + 1) * chroma_masks_len],
+                                coefs: &w.coefs[1],
+                                masks: &w.masks[1],
                             },
                             BandCoefs {
-                                coefs: &band.cr_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len],
-                                masks: &band.cr_m[i * chroma_masks_len..(i + 1) * chroma_masks_len],
+                                coefs: &w.coefs[2],
+                                masks: &w.masks[2],
+                            },
+                        ]
+                    });
+                    code_mcu_row_with_masks(&mut bits, huff, &mut preds, luma_band, chroma, bw);
+                    end_row(&mut bits, &mut preds, row, rows, true);
+                }
+                bits.flush();
+            } else {
+                // Byte-identical parallel DCT/quant into reusable per-worker coefficient slabs.
+                w.luma_c.resize(nr * luma_coefs_len, 0);
+                w.luma_m.resize(nr * luma_masks_len, 0);
+                if !gray {
+                    w.cb_c.resize(nr * chroma_coefs_len, 0);
+                    w.cb_m.resize(nr * chroma_masks_len, 0);
+                    w.cr_c.resize(nr * chroma_coefs_len, 0);
+                    w.cr_m.resize(nr * chroma_masks_len, 0);
+                }
+                for (i, row) in (r0..r1).enumerate() {
+                    backend = dct_mcu_row(
+                        input,
+                        row,
+                        pw,
+                        cw,
+                        bw,
+                        mcu,
+                        gray,
+                        convert,
+                        quant_prep,
+                        &mut w.strips,
+                        &mut w.coefs,
+                        &mut w.masks,
+                    );
+                    w.luma_c[i * luma_coefs_len..(i + 1) * luma_coefs_len]
+                        .copy_from_slice(&w.coefs[0]);
+                    w.luma_m[i * luma_masks_len..(i + 1) * luma_masks_len]
+                        .copy_from_slice(&w.masks[0]);
+                    if !gray {
+                        w.cb_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len]
+                            .copy_from_slice(&w.coefs[1]);
+                        w.cb_m[i * chroma_masks_len..(i + 1) * chroma_masks_len]
+                            .copy_from_slice(&w.masks[1]);
+                        w.cr_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len]
+                            .copy_from_slice(&w.coefs[2]);
+                        w.cr_m[i * chroma_masks_len..(i + 1) * chroma_masks_len]
+                            .copy_from_slice(&w.masks[2]);
+                    }
+                }
+            }
+            w.backend = backend;
+        });
+
+        let mut backend = SimdBackend::Scalar;
+        if with_restart {
+            for slot in &self.workers[..n_bands] {
+                let ws = slot.lock().unwrap_or_else(|e| e.into_inner());
+                backend = ws.backend;
+                sink.push_bytes(&ws.band_out);
+            }
+        } else {
+            let mut preds = [0i16; 3];
+            let mut bits = BitWriter::new(&mut *sink, &mut self.bit_scratch);
+            for slot in &self.workers[..n_bands] {
+                let ws = slot.lock().unwrap_or_else(|e| e.into_inner());
+                backend = ws.backend;
+                for i in 0..ws.rows_done {
+                    let luma_band = BandCoefs {
+                        coefs: &ws.luma_c[i * luma_coefs_len..(i + 1) * luma_coefs_len],
+                        masks: &ws.luma_m[i * luma_masks_len..(i + 1) * luma_masks_len],
+                    };
+                    let chroma = (!gray).then(|| {
+                        [
+                            BandCoefs {
+                                coefs: &ws.cb_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len],
+                                masks: &ws.cb_m[i * chroma_masks_len..(i + 1) * chroma_masks_len],
+                            },
+                            BandCoefs {
+                                coefs: &ws.cr_c[i * chroma_coefs_len..(i + 1) * chroma_coefs_len],
+                                masks: &ws.cr_m[i * chroma_masks_len..(i + 1) * chroma_masks_len],
                             },
                         ]
                     });
@@ -724,8 +730,8 @@ impl JpegEncoder {
                 }
             }
             bits.flush();
-            backend
         }
+        backend
     }
 
     /// SOI, JFIF, the quantisers, the frame, the Huffman tables, the restart interval, and the

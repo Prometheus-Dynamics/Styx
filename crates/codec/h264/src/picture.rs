@@ -20,10 +20,6 @@ impl Plane {
         }
     }
 
-    pub(super) fn at(&self, x: usize, y: usize) -> u8 {
-        self.data[y * self.w + x]
-    }
-
     /// The sample at (`x`, `y`) with both clamped into the plane (8.4.2.2).
     fn clamped(&self, x: isize, y: isize) -> u8 {
         let x = x.clamp(0, self.w as isize - 1) as usize;
@@ -86,10 +82,11 @@ pub(super) const I16_VERTICAL: u8 = 0;
 pub(super) const I16_HORIZONTAL: u8 = 1;
 pub(super) const I16_DC: u8 = 2;
 
-/// Intra16x16 prediction of macroblock (`mbx`, `mby`) from `rec` in `mode`, or `None` when
-/// the mode needs a neighbour that is not there.
-pub(super) fn intra16(
-    rec: &Plane,
+/// Intra16x16 prediction of macroblock (`mbx`, `mby`) from raw row-slice `rec` (stride `w`) in
+/// `mode`, or `false` when the mode needs a neighbour that is not there.
+pub(super) fn intra16_raw(
+    rec: &[u8],
+    w: usize,
     (mbx, mby): (usize, usize),
     mode: u8,
     out: &mut [u8; 256],
@@ -99,22 +96,22 @@ pub(super) fn intra16(
     match mode {
         I16_VERTICAL if top => {
             for r in 0..16 {
-                out[r * 16..][..16].copy_from_slice(&rec.data[(y0 - 1) * rec.w + x0..][..16]);
+                out[r * 16..][..16].copy_from_slice(&rec[(y0 - 1) * w + x0..][..16]);
             }
         }
         I16_HORIZONTAL if left => {
             for r in 0..16 {
-                out[r * 16..][..16].fill(rec.at(x0 - 1, y0 + r));
+                out[r * 16..][..16].fill(rec[(y0 + r) * w + x0 - 1]);
             }
         }
         I16_DC => {
             let st: u32 = if top {
-                (0..16).map(|i| u32::from(rec.at(x0 + i, y0 - 1))).sum()
+                (0..16).map(|i| u32::from(rec[(y0 - 1) * w + x0 + i])).sum()
             } else {
                 0
             };
             let sl: u32 = if left {
-                (0..16).map(|i| u32::from(rec.at(x0 - 1, y0 + i))).sum()
+                (0..16).map(|i| u32::from(rec[(y0 + i) * w + x0 - 1])).sum()
             } else {
                 0
             };
@@ -131,15 +128,21 @@ pub(super) fn intra16(
     true
 }
 
-/// Chroma DC prediction (8.3.4.1-3) of macroblock (`mbx`, `mby`): each 4x4 block from the
-/// four samples above and/or left of it, by the block's position.
-pub(super) fn chroma_dc(rec: &Plane, (mbx, mby): (usize, usize), out: &mut [u8; 64]) {
+/// Intra16x16 prediction of macroblock (`mbx`, `mby`) from `rec` in `mode`, or `None` when
+/// the mode needs a neighbour that is not there.
+pub(super) fn intra16(rec: &Plane, at: (usize, usize), mode: u8, out: &mut [u8; 256]) -> bool {
+    intra16_raw(&rec.data, rec.w, at, mode, out)
+}
+
+/// Chroma DC prediction (8.3.4.1-3) of macroblock (`mbx`, `mby`) from raw row-slice `rec`
+/// (stride `w`).
+pub(super) fn chroma_dc_raw(rec: &[u8], w: usize, (mbx, mby): (usize, usize), out: &mut [u8; 64]) {
     let (x0, y0) = (mbx * 8, mby * 8);
     let (top, left) = (mby > 0, mbx > 0);
     for b in 0..4 {
         let (bx, by) = ((b & 1) * 4, (b >> 1) * 4);
-        let st = || -> u32 { (0..4).map(|i| u32::from(rec.at(x0 + bx + i, y0 - 1))).sum() };
-        let sl = || -> u32 { (0..4).map(|i| u32::from(rec.at(x0 - 1, y0 + by + i))).sum() };
+        let st = || -> u32 { (0..4).map(|i| u32::from(rec[(y0 - 1) * w + x0 + bx + i])).sum() };
+        let sl = || -> u32 { (0..4).map(|i| u32::from(rec[(y0 + by + i) * w + x0 - 1])).sum() };
         let dc = match (bx, by) {
             // Top-right: the samples above first.
             (4, 0) if top => (st() + 2) >> 2,
@@ -158,6 +161,19 @@ pub(super) fn chroma_dc(rec: &Plane, (mbx, mby): (usize, usize), out: &mut [u8; 
         for r in 0..4 {
             out[(by + r) * 8 + bx..][..4].fill(dc as u8);
         }
+    }
+}
+
+/// Chroma DC prediction (8.3.4.1-3) of macroblock (`mbx`, `mby`): each 4x4 block from the
+/// four samples above and/or left of it, by the block's position.
+pub(super) fn chroma_dc(rec: &Plane, at: (usize, usize), out: &mut [u8; 64]) {
+    chroma_dc_raw(&rec.data, rec.w, at, out);
+}
+
+/// Writes an `n` x `n` block into raw row-slice `dst` (stride `w`) at (`x`, `y`).
+pub(super) fn put_raw(dst: &mut [u8], w: usize, x: usize, y: usize, n: usize, block: &[u8]) {
+    for r in 0..n {
+        dst[(y + r) * w + x..][..n].copy_from_slice(&block[r * n..][..n]);
     }
 }
 
@@ -215,7 +231,25 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
             }
             return;
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 enabled at compile time; bounds checked above (`ux + 8 + pad <= w`,
+            // `uy + 8 + pad <= h`).
+            unsafe {
+                chroma_mc_sse2(
+                    rf.data.as_ptr().add(uy * w + ux),
+                    w,
+                    fx as u8,
+                    fy as u8,
+                    out.as_mut_ptr(),
+                );
+            }
+            return;
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2")
+        )))]
         {
             if fy == 0 {
                 let w0 = (8 - fx) as u16;
@@ -281,6 +315,74 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
                 let d = i32::from(rf.clamped(px + 1, py + 1));
                 ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8
             };
+        }
+    }
+}
+
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[target_feature(enable = "sse2")]
+unsafe fn chroma_mc_sse2(src: *const u8, stride: usize, fx: u8, fy: u8, out: *mut u8) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let zero = _mm_setzero_si128();
+    // SAFETY: caller verified `8 + (fx != 0)` columns and `8 + (fy != 0)` rows readable,
+    // and `out` holds 64 writable bytes.
+    unsafe {
+        if fy == 0 {
+            let w0 = _mm_set1_epi16((8 - fx) as i16);
+            let w1 = _mm_set1_epi16(fx as i16);
+            let four = _mm_set1_epi16(4);
+            for r in 0..8 {
+                let row = src.add(r * stride);
+                let a = _mm_unpacklo_epi8(_mm_loadl_epi64(row.cast()), zero);
+                let b = _mm_unpacklo_epi8(_mm_loadl_epi64(row.add(1).cast()), zero);
+                let s = _mm_add_epi16(
+                    _mm_add_epi16(_mm_mullo_epi16(a, w0), _mm_mullo_epi16(b, w1)),
+                    four,
+                );
+                let p = _mm_packus_epi16(_mm_srli_epi16::<3>(s), zero);
+                _mm_storel_epi64(out.add(r * 8).cast(), p);
+            }
+            return;
+        }
+        if fx == 0 {
+            let w0 = _mm_set1_epi16((8 - fy) as i16);
+            let w1 = _mm_set1_epi16(fy as i16);
+            let four = _mm_set1_epi16(4);
+            let mut a = _mm_unpacklo_epi8(_mm_loadl_epi64(src.cast()), zero);
+            for r in 0..8 {
+                let b = _mm_unpacklo_epi8(_mm_loadl_epi64(src.add((r + 1) * stride).cast()), zero);
+                let s = _mm_add_epi16(
+                    _mm_add_epi16(_mm_mullo_epi16(a, w0), _mm_mullo_epi16(b, w1)),
+                    four,
+                );
+                let p = _mm_packus_epi16(_mm_srli_epi16::<3>(s), zero);
+                _mm_storel_epi64(out.add(r * 8).cast(), p);
+                a = b;
+            }
+            return;
+        }
+        let w00 = _mm_set1_epi16(((8 - fx) * (8 - fy)) as i16);
+        let w10 = _mm_set1_epi16((fx * (8 - fy)) as i16);
+        let w01 = _mm_set1_epi16(((8 - fx) * fy) as i16);
+        let w11 = _mm_set1_epi16((fx * fy) as i16);
+        let r32 = _mm_set1_epi16(32);
+        let mut a = _mm_unpacklo_epi8(_mm_loadl_epi64(src.cast()), zero);
+        let mut b = _mm_unpacklo_epi8(_mm_loadl_epi64(src.add(1).cast()), zero);
+        for r in 0..8 {
+            let next_row = src.add((r + 1) * stride);
+            let cc = _mm_unpacklo_epi8(_mm_loadl_epi64(next_row.cast()), zero);
+            let d = _mm_unpacklo_epi8(_mm_loadl_epi64(next_row.add(1).cast()), zero);
+            let top = _mm_add_epi16(_mm_mullo_epi16(a, w00), _mm_mullo_epi16(b, w10));
+            let bot = _mm_add_epi16(_mm_mullo_epi16(cc, w01), _mm_mullo_epi16(d, w11));
+            let s = _mm_add_epi16(_mm_add_epi16(top, bot), r32);
+            let p = _mm_packus_epi16(_mm_srli_epi16::<6>(s), zero);
+            _mm_storel_epi64(out.add(r * 8).cast(), p);
+            a = cc;
+            b = d;
         }
     }
 }

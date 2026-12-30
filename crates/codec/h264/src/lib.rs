@@ -21,6 +21,7 @@ mod headers;
 mod mb;
 mod params;
 mod picture;
+mod pool;
 mod rate;
 mod stream;
 mod subpel;
