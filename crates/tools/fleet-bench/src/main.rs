@@ -1416,22 +1416,34 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
             || info.name.to_ascii_lowercase().contains("hevc-dec");
         let nc12_w = (w as usize).next_multiple_of(128);
         let nc12_h = (h as usize).next_multiple_of(16);
-        let nc12_len = nc12_w * nc12_h * 3 / 2;
+        let nc12_y_len = nc12_w * nc12_h;
+        let nc12_c_len = nc12_w * nc12_h / 2;
+        let nc12_len = nc12_y_len + nc12_c_len;
+        let nc12_y_layouts =
+            Layouts::new(&[PlaneLayout::new(0, nc12_w, nc12_y_len)]).expect("nc12 y");
+        let nc12_c_layouts =
+            Layouts::new(&[PlaneLayout::new(0, nc12_w, nc12_c_len)]).expect("nc12 c");
         let nc12_layouts = Layouts::new(&[PlaneLayout::new(0, nc12_w, nc12_len)]).expect("nc12");
         let nv12_layouts = packed_layouts(FourCc::NV12, w, h, None, None).expect("out");
-        let pic_candidates: &[(FourCc, Layouts)] = if is_bcm_hevc {
+        let pic_candidates: &[(FourCc, Layouts, Option<Layouts>)] = if is_bcm_hevc {
             &[
-                (styx_block::decoder::NC12, nc12_layouts),
-                (FourCc::NV12, nv12_layouts),
+                (
+                    styx_block::decoder::NC12_MPLANE,
+                    nc12_y_layouts,
+                    Some(nc12_c_layouts),
+                ),
+                (styx_block::decoder::NC12, nc12_layouts, None),
+                (FourCc::NV12, nv12_layouts, None),
             ]
         } else {
-            &[(FourCc::NV12, nv12_layouts)]
+            &[(FourCc::NV12, nv12_layouts, None)]
         };
         let bitstream =
             MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).expect("res"));
         let in_layouts = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
 
-        for (cand_idx, &(pic_cc, out_layouts)) in pic_candidates.iter().enumerate() {
+        for (cand_idx, &(pic_cc, out_layouts, out_uv_layouts)) in pic_candidates.iter().enumerate() {
+            let planes = if out_uv_layouts.is_some() { 2 } else { 1 };
             match LiveSession::open(&client, entry, Duration::from_secs(2)) {
                 Ok(session) => {
                     let pool = session.pool().clone();
@@ -1463,24 +1475,57 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                             pool.acquire(FrameEntry::new(frame_id, stamp, picture, out_layouts)),
                         ) else {
                             println!(
-                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},pixfmt={pic_cc} reason=\"pool exhausted\"",
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},pixfmt={pic_cc},planes={planes} reason=\"pool exhausted\"",
                                 info.name
                             );
                             ok = false;
                             break;
                         };
+                        // 2-plane Nc12 needs 2 capture buffers: 1 inp + 2 out + 1 work + 1 result = 5.
+                        let mut out_uv = if let Some(uv_layouts) = out_uv_layouts {
+                            match pool.acquire(FrameEntry::new(
+                                frame_id, stamp, picture, uv_layouts,
+                            )) {
+                                Ok(lease) => Some(lease),
+                                Err(_) => {
+                                    drop(out);
+                                    drop(inp);
+                                    if i == 0 && cand_idx + 1 < pic_candidates.len() {
+                                        ok = false;
+                                        fallback = true;
+                                        break;
+                                    }
+                                    println!(
+                                        "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},pixfmt={pic_cc},planes={planes} reason=\"pool exhausted for chroma plane\"",
+                                        info.name
+                                    );
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         if let Some(mut wr) = inp.write() {
                             wr.bytes()[..au.len()].copy_from_slice(&au);
                         }
                         let t0 = Instant::now();
-                        if let Err(err) = decoder.decode(&inp, &mut out) {
+                        let decode_res = if let Some(uv) = out_uv.as_mut() {
+                            decoder.decode_mplane(&inp, &mut out, uv)
+                        } else {
+                            decoder.decode(&inp, &mut out)
+                        };
+                        if let Err(err) = decode_res {
+                            drop(out_uv);
+                            drop(out);
+                            drop(inp);
                             if i == 0 && cand_idx + 1 < pic_candidates.len() {
                                 ok = false;
                                 fallback = true;
                                 break;
                             }
                             println!(
-                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},driver={},pixfmt={pic_cc} reason=\"{err}\"",
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},driver={},pixfmt={pic_cc},planes={planes} reason=\"{err}\"",
                                 info.name, info.driver
                             );
                             ok = false;
@@ -1495,6 +1540,9 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                         {
                             nonzero = true;
                         }
+                        drop(out_uv);
+                        drop(out);
+                        drop(inp);
                     }
                     if fallback {
                         continue;
@@ -1507,7 +1555,10 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                             "320x240",
                             times.len(),
                             &st,
-                            &format!("dev={},driver={},pixfmt={pic_cc}", info.name, info.driver),
+                            &format!(
+                                "dev={},driver={},pixfmt={pic_cc},planes={planes}",
+                                info.name, info.driver
+                            ),
                             if nonzero {
                                 "nv12_nonzero"
                             } else {
@@ -1532,18 +1583,9 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
         );
     }
 
-    // 2. H.264 stateless decode (`vpu121` on `rock-5c`, `vpu` on `zero-3e`) fed with an Annex-B
-    //    IDR+P stream encoded on the fly by `StyxH264`.
-    let h264_info = blocks.iter().find(|b| {
-        b.job_stream.is_some()
-            && !b.name.to_ascii_lowercase().contains("hevc")
-            && !b.driver.to_ascii_lowercase().contains("hevc")
-            && (b.name.to_ascii_lowercase().contains("vpu")
-                || b.name.to_ascii_lowercase().contains("h264")
-                || b.driver.to_ascii_lowercase().contains("hantro")
-                || b.driver.to_ascii_lowercase().contains("rkvdec")
-                || b.driver.to_ascii_lowercase().contains("vpu"))
-    });
+    // 2. H.264 stateless decode (`rkvdec`/`vpu121` on `rock-5c`, `vpu` on `zero-3e`) fed with
+    //    an Annex-B IDR+P stream encoded on the fly by `StyxH264`.
+    let h264_info = select_h264_stateless_block(blocks);
     if let Some(info) = h264_info
         && let Some(entry) = devices
             .iter()
@@ -2186,5 +2228,72 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn is_rkvdec_block(b: &styx_block::CodecBlockInfo) -> bool {
+    b.name.to_ascii_lowercase().contains("rkvdec")
+        || b.driver.to_ascii_lowercase().contains("rkvdec")
+}
+
+fn select_h264_stateless_block(
+    blocks: &[styx_block::CodecBlockInfo],
+) -> Option<&styx_block::CodecBlockInfo> {
+    let matches = |b: &&styx_block::CodecBlockInfo| {
+        let name = b.name.to_ascii_lowercase();
+        let driver = b.driver.to_ascii_lowercase();
+        b.job_stream.is_some()
+            && !name.contains("hevc")
+            && !driver.contains("hevc")
+            && (name.contains("rkvdec")
+                || name.contains("vpu")
+                || name.contains("h264")
+                || driver.contains("hantro")
+                || driver.contains("rkvdec")
+                || driver.contains("vpu"))
+    };
+    blocks
+        .iter()
+        .filter(matches)
+        .find(|b| is_rkvdec_block(b))
+        .or_else(|| blocks.iter().find(matches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blk(index: u32, name: &str, driver: &str, stream: Option<&str>) -> styx_block::CodecBlockInfo {
+        styx_block::CodecBlockInfo {
+            index,
+            name: name.into(),
+            driver: driver.into(),
+            kind: styx_block::classify_block(name, driver),
+            job_stream: stream.map(Into::into),
+            probe_error: None,
+        }
+    }
+
+    #[test]
+    fn h264_stateless_discovery_prefers_rkvdec_and_matches_name_or_driver() {
+        let hevc = blk(0, "hevc-dec", "rpi-hevc-dec", Some("jobs"));
+        let vpu121 = blk(1, "vpu121", "hantro-vpu", Some("jobs"));
+        let rkvdec_by_name = blk(2, "rkvdec", "v4l2-stateless", Some("jobs"));
+        let rkvdec_no_stream = blk(3, "rkvdec", "v4l2-stateless", None);
+
+        assert_eq!(
+            select_h264_stateless_block(&[hevc.clone(), vpu121.clone(), rkvdec_by_name.clone()])
+                .map(|b| b.name.as_str()),
+            Some("rkvdec")
+        );
+        assert_eq!(
+            select_h264_stateless_block(&[hevc.clone(), rkvdec_no_stream, vpu121.clone()])
+                .map(|b| b.name.as_str()),
+            Some("vpu121")
+        );
+        assert_eq!(
+            select_h264_stateless_block(&[hevc]),
+            None
+        );
     }
 }
