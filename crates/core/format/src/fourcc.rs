@@ -47,6 +47,7 @@ impl FourCc {
     pub const BGR3: Self = Self::new(*b"BGR3");
     pub const RGBA: Self = Self::new(*b"RGBA");
     pub const BGRA: Self = Self::new(*b"BGRA");
+    pub const AR24: Self = Self::new(*b"AR24");
     pub const XR24: Self = Self::new(*b"XR24");
     pub const XB24: Self = Self::new(*b"XB24");
     pub const RG48: Self = Self::new(*b"RG48");

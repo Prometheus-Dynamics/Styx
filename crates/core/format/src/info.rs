@@ -296,6 +296,7 @@ pub const FORMATS: &[FormatInfo] = {
         rgb(b"BGR3", 3, O::Bgr, U8x3),
         rgb(b"RGBA", 4, O::Rgba, U8x4),
         rgb(b"BGRA", 4, O::Bgra, U8x4),
+        rgb(b"AR24", 4, O::Bgra, U8x4),
         rgb(b"XR24", 4, O::Bgrx, U8x4),
         rgb(b"XB24", 4, O::Rgbx, U8x4),
         rgb(b"RG48", 6, O::Rgb, U16x3),

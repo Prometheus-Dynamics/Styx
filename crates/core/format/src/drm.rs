@@ -215,6 +215,7 @@ pub const ALIASES: &[(FourCc, FourCc)] = &[
     (FourCc::Y16, FourCc::R16),
     (FourCc::RGB3, FourCc::RG24),
     (FourCc::BGR3, FourCc::BG24),
+    (FourCc::AR24, FourCc::BGRA),
     (FourCc::RGB6, FourCc::RG48),
     (FourCc::I420, FourCc::YU12),
     (FourCc::BGGR, FourCc::new(*b"BA81")),

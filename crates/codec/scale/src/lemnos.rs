@@ -27,7 +27,7 @@ use lemnos_contract_image_scaler::{
 use lemnos_core::{Encode, Writer};
 use lemnos_linux_stream::LinuxStreams;
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
-use styx_format::{FourCc, PlaneGeometry};
+use styx_format::{ChromaSubsampling, FourCc, PackedChannelOrder, PlaneGeometry, Storage};
 use styx_frame::{BufferMemory, BufferSize, CpuRead, FdMemory, FrameLease, FramePool, MemoryKind};
 use styx_lemnos::{Client, DeviceEntry, FrameStream};
 
@@ -598,7 +598,7 @@ impl<M> Converter<M> for Lemnos {
             dst.resolution.width.get() as usize,
             dst.resolution.height.get() as usize,
         );
-        if !layout::fits(code, sw, sh) || !layout::fits(code, dw, dh) {
+        if !fits_format(code, sw, sh) || !fits_format(code, dw, dh) {
             return Err(CodecError::Rejected(format!(
                 "{sw}x{sh} to {dw}x{dh}: sides do not suit {code}"
             )));
@@ -849,7 +849,7 @@ impl<M> Converter<M> for LemnosConvert {
                 "image.convert/1 requires identical dimensions, got {sw}x{sh} -> {dw}x{dh}"
             )));
         }
-        if !layout::fits(want_in, sw, sh) || !layout::fits(want_out, dw, dh) {
+        if !fits_format(want_in, sw, sh) || !fits_format(want_out, dw, dh) {
             return Err(CodecError::Rejected(format!(
                 "{sw}x{sh}: sides do not suit {want_in}->{want_out}"
             )));
@@ -948,6 +948,43 @@ fn image(buffer: u32, width: usize, height: usize, code: FourCc, stride: usize) 
     }
 }
 
+/// Whether `width` and `height` suit `code` for Lemnos hardware scaling or conversion, driven
+/// by [`styx_format::FormatInfo`] so hardware-only formats (`XR24`, `XB24`, `RGB3`, `BGR3`,
+/// `AR24`, packed 4:2:2 YUV, etc.) are validated accurately.
+///
+/// Rejects unknown or compressed formats and zero dimensions; requires even `width` and `height`
+/// for [`ChromaSubsampling::Cs420`], even `width` for [`ChromaSubsampling::Cs422`] or packed
+/// 4:2:2 YUV, and accepts any non-zero dimensions for RGB/RGBA/XRGB/XBGR/ARGB/Gray formats.
+pub(crate) fn fits_format(code: FourCc, width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(info) = code.info() else {
+        return false;
+    };
+    if info.storage == Storage::Compressed {
+        return false;
+    }
+    if info.subsampling == Some(ChromaSubsampling::Cs420) {
+        return width.is_multiple_of(2) && height.is_multiple_of(2);
+    }
+    if info.subsampling == Some(ChromaSubsampling::Cs422) {
+        return width.is_multiple_of(2);
+    }
+    if let Some(packed) = info.packed
+        && matches!(
+            packed.order,
+            PackedChannelOrder::Yuyv
+                | PackedChannelOrder::Uyvy
+                | PackedChannelOrder::Yvyu
+                | PackedChannelOrder::Vyuy
+        )
+    {
+        return width.is_multiple_of(2);
+    }
+    true
+}
+
 /// The planes of a packed image of `code`, `width` x `height`.
 fn geometry(
     code: FourCc,
@@ -979,5 +1016,53 @@ mod tests {
         assert!(rank_device_entry("rga3", "rockchip-rga") > rank_device_entry("rga2", "rockchip-rga"));
         assert!(rank_device_entry("rga2_core0", "rga") > rank_device_entry("gsdma0", "k230-gsdma"));
         assert!(rank_device_entry("k230-gsdma", "platform") > rank_device_entry("scaler0", "sim"));
+    }
+
+    #[test]
+    fn fits_format_accepts_hw_convert_pairs_and_rejects_invalid_dims() {
+        for (w, h) in [(1280usize, 800usize), (640, 480)] {
+            for (src, dst) in [
+                (FourCc::NV12, FourCc::XR24),
+                (FourCc::NV12, FourCc::RGB3),
+                (FourCc::AR24, FourCc::NV12),
+            ] {
+                assert!(
+                    fits_format(src, w, h) && fits_format(dst, w, h),
+                    "{src}->{dst} should fit {w}x{h}"
+                );
+                assert!(geometry(src, w, h).is_ok(), "{src} geometry {w}x{h}");
+                assert!(geometry(dst, w, h).is_ok(), "{dst} geometry {w}x{h}");
+            }
+        }
+
+        // Odd dimensions rejected for 4:2:0.
+        assert!(!fits_format(FourCc::NV12, 641, 480));
+        assert!(!fits_format(FourCc::NV12, 640, 481));
+        assert!(!fits_format(FourCc::YU12, 1279, 800));
+
+        // 4:2:2 requires even width, allows odd height.
+        assert!(!fits_format(FourCc::YUYV, 641, 480));
+        assert!(fits_format(FourCc::YUYV, 640, 481));
+        assert!(!fits_format(FourCc::NV16, 641, 480));
+        assert!(fits_format(FourCc::NV16, 640, 481));
+
+        // RGB / RGBA / XRGB / XBGR / ARGB / Gray accept any non-zero dimensions.
+        for code in [
+            FourCc::XR24,
+            FourCc::XB24,
+            FourCc::RGB3,
+            FourCc::BGR3,
+            FourCc::AR24,
+            FourCc::GREY,
+        ] {
+            assert!(fits_format(code, 641, 481), "{code} should accept odd dims");
+            assert!(!fits_format(code, 0, 480));
+            assert!(!fits_format(code, 640, 0));
+        }
+
+        // Compressed and unknown formats rejected.
+        assert!(!fits_format(FourCc::H264, 640, 480));
+        assert!(!fits_format(FourCc::JPEG, 640, 480));
+        assert!(!fits_format(FourCc::new(*b"XXXX"), 640, 480));
     }
 }

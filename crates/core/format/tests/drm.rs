@@ -59,6 +59,7 @@ fn every_styx_format_is_mapped_or_listed_as_unmapped() {
         FourCc::BG24,
         FourCc::RGBA,
         FourCc::BGRA,
+        FourCc::AR24,
         FourCc::NV12,
         FourCc::NV21,
         FourCc::YUYV,
@@ -120,6 +121,7 @@ fn spot_checks_against_drm_fourcc_h() {
     assert_eq!(to_drm(FourCc::BG24), linear(b"RG24"));
     assert_eq!(to_drm(FourCc::RGBA), linear(b"AB24"));
     assert_eq!(to_drm(FourCc::BGRA), linear(b"AR24"));
+    assert_eq!(to_drm(FourCc::AR24), linear(b"AR24"));
     assert_eq!(to_drm(FourCc::XR24), linear(b"XR24"));
     assert_eq!(to_drm(FourCc::RGBP), linear(b"RG16"));
     assert_eq!(from_drm(drm_fourcc(b"RG16"), 0), Some(FourCc::RGBP));
@@ -239,9 +241,9 @@ fn layout_table_agrees_with_drm_byte_order() {
         );
         checked += 1;
     }
-    // RG24, BG24, RGBA, BGRA, XR24, XB24, RG48, BG48 and the aliases RGB3, BGR3, RGB6 (dev had
-    // no layout for RGB6, so it counted 10).
-    assert_eq!(checked, 11);
+    // RG24, BG24, RGBA, BGRA, XR24, XB24, RG48, BG48 and the aliases RGB3, BGR3, AR24, RGB6
+    // (dev had no layout for RGB6, so it counted 10).
+    assert_eq!(checked, 12);
 
     for code in [
         FourCc::RG24,

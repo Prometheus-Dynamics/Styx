@@ -74,7 +74,7 @@ fn every_dev_format_round_trips() {
 }
 
 /// Formats added after `dev` (not present in `dev-golden.tsv`).
-const POST_DEV: &[FourCc] = &[FourCc::RGBP, FourCc::RGBR];
+const POST_DEV: &[FourCc] = &[FourCc::RGBP, FourCc::RGBR, FourCc::AR24];
 
 #[test]
 fn every_format_known_here_is_one_dev_knew() {
