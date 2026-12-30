@@ -38,6 +38,7 @@ use lemnos_contract_camera_isp::{
 };
 use lemnos_contract_camera_receiver::BayerOrder as ContractBayer;
 use lemnos_contract_isp_pisp::{IspPisp, LAYOUT_BACK_END, OUTPUT_BACK_END_0, OUTPUT_BACK_END_1};
+use lemnos_core::Status;
 use styx_aaa::BayerStats;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{FrameEntry, FrameLease, FramePool, Layouts, PlaneLayout};
@@ -216,7 +217,13 @@ impl<M> LiveIsp<M> {
             },
             bayer: contract_bayer(geometry.bayer)?,
         })
-        .map_err(|e| setup(format!("set_input: {e:?}")))?;
+        .map_err(|e| {
+            if e == Status::BUSY {
+                PispError::Busy("set_input returned Status::BUSY")
+            } else {
+                setup(format!("set_input: {e:?}"))
+            }
+        })?;
         let mut layouts = [None, None];
         for (k, layout) in layouts.iter_mut().enumerate() {
             let image = builder.image(k);
@@ -231,7 +238,13 @@ impl<M> LiveIsp<M> {
                         pad_bytes: 0,
                     },
                 )
-                .map_err(|e| setup(format!("set_output {k}: {e:?}")))?;
+                .map_err(|e| {
+                    if e == Status::BUSY {
+                        PispError::Busy("set_output returned Status::BUSY")
+                    } else {
+                        setup(format!("set_output {k}: {e:?}"))
+                    }
+                })?;
             let bytes = image_bytes(&image)?;
             if u64::from(out.size) < bytes {
                 return Err(setup(format!(
@@ -402,7 +415,13 @@ impl<M> LiveIsp<M> {
                             pad_bytes: 0,
                         },
                     )
-                    .map_err(|e| setup(format!("set_output {k}: {e:?}")))?;
+                    .map_err(|e| {
+                        if e == Status::BUSY {
+                            PispError::Busy("set_output returned Status::BUSY")
+                        } else {
+                            setup(format!("set_output {k}: {e:?}"))
+                        }
+                    })?;
                 let bytes = image_bytes(&image)?;
                 if u64::from(out.size) < bytes {
                     return Err(setup(format!(
@@ -522,7 +541,13 @@ impl<M> LiveIsp<M> {
                             pad_bytes: 0,
                         },
                     )
-                    .map_err(|e| setup(format!("set_output {k}: {e:?}")))?;
+                    .map_err(|e| {
+                        if e == Status::BUSY {
+                            PispError::Busy("set_output returned Status::BUSY")
+                        } else {
+                            setup(format!("set_output {k}: {e:?}"))
+                        }
+                    })?;
                 let bytes = image_bytes(&image)?;
                 if u64::from(out.size) < bytes {
                     return Err(setup(format!(
