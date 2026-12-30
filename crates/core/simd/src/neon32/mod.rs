@@ -4,6 +4,8 @@
 //! on the scalar kernels. Each must produce exactly the scalar result; each returns the pixels
 //! it handled (whole blocks) and the dispatcher finishes the row.
 
+pub(super) mod h264;
+pub(super) mod jpeg;
 pub(super) mod rows;
 
 use std::sync::OnceLock;

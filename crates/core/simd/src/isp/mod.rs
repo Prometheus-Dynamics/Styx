@@ -1042,6 +1042,10 @@ pub fn has_fused_bilinear_lut_yuv() -> bool {
     if !crate::vector_enabled() {
         return false;
     }
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        return X86FeatureSet::detect().avx2;
+    }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
     {
         return true;
@@ -1076,6 +1080,22 @@ pub fn bilinear_lut_yuv420_rows(
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize)> = None;
     if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::bilinear_lut_yuv420_rows(
+                X86FeatureSet::detect(),
+                rows,
+                y0,
+                y1,
+                &mut *u,
+                &mut *v,
+                width,
+                kind0,
+                lut,
+                c,
+                interleaved,
+            );
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::bilinear_lut_yuv420_rows(
@@ -1123,6 +1143,10 @@ pub fn has_fused_quad_lut_yuv() -> bool {
     if !crate::vector_enabled() {
         return false;
     }
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        return X86FeatureSet::detect().avx2;
+    }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
     {
         return true;
@@ -1164,6 +1188,25 @@ pub fn quad_rgb_lut_yuv_rows(
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize)> = None;
     if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::quad_rgb_lut_yuv_rows(
+                X86FeatureSet::detect(),
+                top0,
+                bot0,
+                top1,
+                bot1,
+                y0,
+                y1,
+                &mut *u,
+                &mut *v,
+                width,
+                pattern,
+                lut,
+                c,
+                interleaved,
+            );
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::quad_rgb_lut_yuv_rows(

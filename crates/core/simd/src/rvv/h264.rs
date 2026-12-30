@@ -70,6 +70,136 @@ pub(crate) fn sad16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> Opt
     Some((sum & 0xffff) as u32)
 }
 
+/// Early-exit 16x16 SAD on RVV 1.0: checks `sum >= limit` every 4 rows.
+///
+/// # Safety
+/// The V extension must be available; `a` and `b` must each hold `15 * stride + 16` readable bytes.
+pub(crate) unsafe fn sad16_limit_rvv(
+    mut a: *const u8,
+    a_stride: usize,
+    mut b: *const u8,
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut sum: u32 = 0;
+    for _step in 0..4 {
+        let partial: usize;
+        // SAFETY: V extension guaranteed by caller (`super::available()`), 4 rows x 16 bytes readable.
+        unsafe {
+            asm!(
+                ".option push",
+                ".option arch, +v",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vmv.v.i v12, 0",
+                "li {cnt}, 4",
+                "2:",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v8, ({a})",
+                "vle8.v v9, ({b})",
+                "vmaxu.vv v10, v8, v9",
+                "vminu.vv v11, v8, v9",
+                "vsub.vv v10, v10, v11",
+                "vwaddu.wv v12, v12, v10",
+                "add {a}, {a}, {sa}",
+                "add {b}, {b}, {sb}",
+                "addi {cnt}, {cnt}, -1",
+                "bnez {cnt}, 2b",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vmv.s.x v16, zero",
+                "vredsum.vs v16, v12, v16",
+                "vmv.x.s {sum}, v16",
+                ".option pop",
+                a = inout(reg) a,
+                b = inout(reg) b,
+                sa = in(reg) a_stride,
+                sb = in(reg) b_stride,
+                cnt = out(reg) _,
+                sum = out(reg) partial,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _,
+                out("v16") _, out("v17") _,
+                options(nostack, readonly),
+            );
+        }
+        // 4 rows * 16 * 255 = 16320 fits strictly in u16 without sign wrap.
+        sum += (partial & 0xffff) as u32;
+        if sum >= limit {
+            return sum;
+        }
+    }
+    sum
+}
+
+/// Early-exit 16x16 averaged-reference SAD on RVV 1.0: `sum |src - ((a + b + 1) >> 1)|`.
+///
+/// # Safety
+/// The V extension must be available; `src`, `a`, and `b` must each hold `15 * stride + 16` readable bytes.
+pub(crate) unsafe fn sad_avg16_limit_rvv(
+    mut src: *const u8,
+    src_stride: usize,
+    mut a: *const u8,
+    a_stride: usize,
+    mut b: *const u8,
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut sum: u32 = 0;
+    for _step in 0..4 {
+        let partial: usize;
+        // SAFETY: V extension guaranteed by caller (`super::available()`), 4 rows x 16 bytes readable.
+        unsafe {
+            asm!(
+                ".option push",
+                ".option arch, +v",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vmv.v.i v12, 0",
+                "li {cnt}, 4",
+                "2:",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v6, ({s})",
+                "vle8.v v8, ({a})",
+                "vle8.v v9, ({b})",
+                // Exact rounded-up average `(a + b + 1) >> 1` with `vxrm = rnu` (0) or explicit widening.
+                "vwaddu.vv v14, v8, v9",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vadd.vi v14, v14, 1",
+                "vnsrl.wi v10, v14, 1",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vmaxu.vv v8, v6, v10",
+                "vminu.vv v9, v6, v10",
+                "vsub.vv v8, v8, v9",
+                "vwaddu.wv v12, v12, v8",
+                "add {s}, {s}, {ss}",
+                "add {a}, {a}, {sa}",
+                "add {b}, {b}, {sb}",
+                "addi {cnt}, {cnt}, -1",
+                "bnez {cnt}, 2b",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vmv.s.x v16, zero",
+                "vredsum.vs v16, v12, v16",
+                "vmv.x.s {sum}, v16",
+                ".option pop",
+                s = inout(reg) src,
+                a = inout(reg) a,
+                b = inout(reg) b,
+                ss = in(reg) src_stride,
+                sa = in(reg) a_stride,
+                sb = in(reg) b_stride,
+                cnt = out(reg) _,
+                sum = out(reg) partial,
+                out("v6") _, out("v8") _, out("v9") _, out("v10") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _,
+                options(nostack, readonly),
+            );
+        }
+        sum += (partial & 0xffff) as u32;
+        if sum >= limit {
+            return sum;
+        }
+    }
+    sum
+}
+
 /// `simd::h264::residual_quant` on vectors.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn residual_quant(

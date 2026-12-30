@@ -668,3 +668,77 @@ pub(super) fn mono_zone_sums(
     };
     (done > 0).then_some((backend, done, sums))
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quad_rgb_lut_yuv_rows(
+    f: X86FeatureSet,
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected; dispatcher sized all slices for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            color::quad_rgb_lut_yuv_avx2(
+                top0,
+                bot0,
+                top1,
+                bot1,
+                y0,
+                y1,
+                u,
+                v,
+                width,
+                pattern,
+                lut,
+                c,
+                interleaved,
+            )
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bilinear_lut_yuv420_rows(
+    f: X86FeatureSet,
+    rows: [&[u16]; 4],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    kind0: RowKind,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected; dispatcher sized all slices for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            color::bilinear_lut_yuv420_avx2(
+                rows,
+                y0,
+                y1,
+                u,
+                v,
+                width,
+                kind0,
+                lut,
+                c,
+                interleaved,
+            )
+        });
+    }
+    None
+}

@@ -321,6 +321,17 @@ pub fn fdct_quant_zigzag_band_with_masks(
         ) {
             return b;
         }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        if let Some(b) = super::rvv::jpeg::fdct_quant_zigzag_band(
+            band,
+            stride,
+            blocks,
+            quant.quant(),
+            out,
+            &mut masks[..blocks],
+        ) {
+            return b;
+        }
     }
     let backend = fdct_quant_band_inner(band, stride, blocks, quant, out, None);
     for (b, m) in masks.iter_mut().take(blocks).enumerate() {
@@ -364,12 +375,38 @@ pub fn fdct_quant_nv12_chroma_zigzag_band_with_masks(
         return SimdBackend::Scalar;
     }
     if super::policy() == super::SimdPolicy::Auto {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        if let Some(b) = super::x86::fdct_quant_nv12_chroma_zigzag_band(
+            uv,
+            uv_stride,
+            blocks,
+            quant,
+            out_cb,
+            &mut masks_cb[..blocks],
+            out_cr,
+            &mut masks_cr[..blocks],
+        ) {
+            return b;
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         if let Some(b) = super::neon::fdct_quant_nv12_chroma_zigzag_band(
             uv,
             uv_stride,
             blocks,
             quant,
+            out_cb,
+            &mut masks_cb[..blocks],
+            out_cr,
+            &mut masks_cr[..blocks],
+        ) {
+            return b;
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        if let Some(b) = super::rvv::jpeg::fdct_quant_nv12_chroma_zigzag_band(
+            uv,
+            uv_stride,
+            blocks,
+            quant.quant(),
             out_cb,
             &mut masks_cb[..blocks],
             out_cr,
@@ -422,6 +459,10 @@ pub fn nonzero_mask_64(coefs: &[i16; 64]) -> u64 {
         {
             return super::neon::nonzero_mask_64(coefs);
         }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        if let Some(m) = super::rvv::jpeg::nonzero_mask_64(coefs) {
+            return m;
+        }
     }
     nonzero_mask_64_scalar(coefs)
 }
@@ -464,6 +505,17 @@ fn fdct_quant_band_inner(
         if let Some(b) =
             super::neon::fdct_quant_band(band, stride, blocks, quant, out, masks.as_deref_mut())
         {
+            return b;
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        if let Some(b) = super::neon32::jpeg::fdct_quant_band(
+            band,
+            stride,
+            blocks,
+            quant,
+            out,
+            masks.as_deref_mut(),
+        ) {
             return b;
         }
         #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]

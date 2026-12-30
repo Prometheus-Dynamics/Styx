@@ -466,6 +466,29 @@ pub(super) fn fdct_quant_zigzag_band(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fdct_quant_nv12_chroma_zigzag_band(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &super::jpeg::FdctQuant,
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) -> Option<SimdBackend> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above; caller asserted uv/out/masks sizes.
+        unsafe {
+            jpeg::fdct_quant_nv12_chroma_zigzag_avx2(
+                uv, uv_stride, blocks, quant, out_cb, masks_cb, out_cr, masks_cr,
+            )
+        };
+        return Some(SimdBackend::X86Avx2);
+    }
+    None
+}
+
 pub(super) fn nonzero_mask_64(coefs: &[i16; 64]) -> Option<u64> {
     if X86FeatureSet::detect().avx2 {
         // SAFETY: AVX2 was detected above.

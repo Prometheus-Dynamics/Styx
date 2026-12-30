@@ -163,6 +163,26 @@ pub fn sad16_limit(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: 
             super::neon::h264::sad16_limit_neon(a.as_ptr(), a_stride, b.as_ptr(), b_stride, limit)
         };
     }
+    #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+    if super::rvv::available() {
+        // SAFETY: RVV V extension verified by `available()` and lengths were asserted above.
+        return unsafe {
+            super::rvv::h264::sad16_limit_rvv(a.as_ptr(), a_stride, b.as_ptr(), b_stride, limit)
+        };
+    }
+    #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+    if super::neon32::available() {
+        // SAFETY: NEON verified by `available()` and lengths were asserted above.
+        return unsafe {
+            super::neon32::h264::sad16_limit_neon32(
+                a.as_ptr(),
+                a_stride,
+                b.as_ptr(),
+                b_stride,
+                limit,
+            )
+        };
+    }
     sad16_limit_scalar(a, a_stride, b, b_stride, limit)
 }
 
@@ -250,6 +270,20 @@ impl SadFn {
             return Self {
                 sad16_limit: super::neon::h264::sad16_limit_neon,
                 sad_avg16_limit: super::neon::h264::sad_avg16_limit_neon,
+            };
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        if super::rvv::available() {
+            return Self {
+                sad16_limit: super::rvv::h264::sad16_limit_rvv,
+                sad_avg16_limit: super::rvv::h264::sad_avg16_limit_rvv,
+            };
+        }
+        #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+        if super::neon32::available() {
+            return Self {
+                sad16_limit: super::neon32::h264::sad16_limit_neon32,
+                sad_avg16_limit: sad_avg16_limit_scalar_ptr,
             };
         }
         Self {
@@ -390,7 +424,7 @@ fn residual_quant_inner(
     ac_only: bool,
     dc: &mut [i32],
     levels: &mut [[i32; 16]],
-    masks: Option<&mut [u16]>,
+    #[allow(unused_mut)] mut masks: Option<&mut [u16]>,
     thr: Option<&[u16; 16]>,
 ) -> SimdBackend {
     check_grid(src, src_stride, grid);
@@ -475,6 +509,21 @@ fn residual_quant_inner(
                 *dst = bits;
             }
         }
+        return b;
+    }
+    #[cfg(all(feature = "neon", target_arch = "arm", target_os = "linux"))]
+    if let Some(b) = super::neon32::h264::residual_quant(
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        grid,
+        q,
+        ac_only,
+        dc,
+        levels,
+        masks.as_deref_mut(),
+    ) {
         return b;
     }
     residual_quant_scalar(

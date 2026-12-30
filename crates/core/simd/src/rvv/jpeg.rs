@@ -246,6 +246,125 @@ unsafe fn fdct_strip(
     n
 }
 
+/// 64-bit natural-order non-zero bitmask for one 8x8 `i16` block using RVV 1.0 `vmsne.vi`.
+pub(crate) fn nonzero_mask_64(coefs: &[i16; 64]) -> Option<u64> {
+    if !super::available() {
+        return None;
+    }
+    let mask: u64;
+    // SAFETY: V extension verified by `available()`; `coefs` holds 64 `i16` values (128 bytes).
+    unsafe {
+        asm!(
+            ".option push",
+            ".option arch, +v",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vle16.v v8, ({p})",
+            "vmsne.vi v0, v8, 0",
+            "vsetivli zero, 4, e8, mf4, ta, ma",
+            "vmv.s.x v16, zero",
+            // On RV64, 32 mask bits fit in the low 4 bytes of v0.
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {lo}, v0",
+            "addi {p}, {p}, 64",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vle16.v v8, ({p})",
+            "vmsne.vi v0, v8, 0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {hi}, v0",
+            "slli {hi}, {hi}, 32",
+            "slli {lo}, {lo}, 32",
+            "srli {lo}, {lo}, 32",
+            "or {mask}, {lo}, {hi}",
+            ".option pop",
+            p = inout(reg) coefs.as_ptr() => _,
+            lo = out(reg) _,
+            hi = out(reg) _,
+            mask = out(reg) mask,
+            out("v0") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v16") _,
+            options(nostack, readonly),
+        );
+    }
+    Some(mask)
+}
+
+/// Batched RVV 1.0 FDCT + quant + zigzag + non-zero masks for `blocks` 8x8 blocks.
+pub(crate) fn fdct_quant_zigzag_band(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &[u16; 64],
+    out: &mut [i16],
+    masks: &mut [u64],
+) -> Option<SimdBackend> {
+    let backend = fdct_quant(band, stride, blocks, quant, out)?;
+    for (b, m) in masks.iter_mut().take(blocks).enumerate() {
+        let blk = &mut out[64 * b..64 * b + 64];
+        let mut nat = [0i16; 64];
+        nat.copy_from_slice(blk);
+        for (k, &idx) in super::super::jpeg::ZIGZAG.iter().enumerate() {
+            blk[k] = nat[usize::from(idx)];
+        }
+        let arr: &[i16; 64] = (&*blk).try_into().expect("64 coefficients");
+        *m = nonzero_mask_64(arr).unwrap_or_else(|| super::super::jpeg::nonzero_mask_64_scalar(arr));
+    }
+    Some(backend)
+}
+
+/// Fused RVV 1.0 NV12 chroma deinterleave (`vlseg2e8.v`) + batched FDCT + quant + zigzag + masks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fdct_quant_nv12_chroma_zigzag_band(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &[u16; 64],
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) -> Option<SimdBackend> {
+    if blocks == 0 || !super::available() {
+        return None;
+    }
+    let width = 8 * blocks;
+    let mut cb_band = [0u8; 8 * 8 * CAP];
+    let mut cr_band = [0u8; 8 * 8 * CAP];
+    let mut done = 0usize;
+    let mut backend = SimdBackend::Rvv;
+    while done < blocks {
+        let take = (blocks - done).min(CAP);
+        let row_pairs = 8 * take;
+        let row_stride = row_pairs;
+        for r in 0..8 {
+            let src = &uv[r * uv_stride + 16 * done..];
+            let cb_dst = &mut cb_band[r * row_stride..r * row_stride + row_pairs];
+            let cr_dst = &mut cr_band[r * row_stride..r * row_stride + row_pairs];
+            // SAFETY: V extension verified by `available()`; `src` holds `2 * row_pairs` bytes.
+            unsafe { super::rows::deinterleave_uv(src, cb_dst, cr_dst, row_pairs) };
+        }
+        let _ = width;
+        backend = fdct_quant_zigzag_band(
+            &cb_band[..8 * row_stride],
+            row_stride,
+            take,
+            quant,
+            &mut out_cb[64 * done..64 * (done + take)],
+            &mut masks_cb[done..done + take],
+        )?;
+        fdct_quant_zigzag_band(
+            &cr_band[..8 * row_stride],
+            row_stride,
+            take,
+            quant,
+            &mut out_cr[64 * done..64 * (done + take)],
+            &mut masks_cr[done..done + take],
+        )?;
+        done += take;
+    }
+    Some(backend)
+}
+
 /// `simd::jpeg::rgb_ycc420_rows` on vectors, for `pairs` pixel pairs of a 3-byte layout
 /// (4-byte layouts: `None`, the scalar function runs).
 #[allow(clippy::too_many_arguments)]

@@ -453,6 +453,175 @@ unsafe fn fdct_quant_avx2_inner<const WITH_MASKS: bool, const ZIGZAG_OUT: bool>(
     }
 }
 
+/// Fused NV12 interleaved chroma (`CbCr` byte pairs) deinterleave + 8x8 FDCT + quantisation +
+/// JPEG zig-zag + non-zero bitmask for `blocks` chroma block pairs in an 8-row UV band using
+/// `vpshufb` deinterleave straight into the 2-block `fdct_1d_x2` butterfly.
+///
+/// # Safety
+/// AVX2 must be available; `uv.len() >= 7 * uv_stride + 16 * blocks`,
+/// `out_cb.len() >= 64 * blocks`, `out_cr.len() >= 64 * blocks`,
+/// `masks_cb.len() >= blocks`, `masks_cr.len() >= blocks`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fdct_quant_nv12_chroma_zigzag_avx2(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) {
+    let half_ptr = quant.half.as_ptr();
+    let recip_ptr = quant.recip31.as_ptr();
+    let c128 = _mm256_set1_epi16(128);
+    let bias_row = _mm256_set1_epi32(1 << 10);
+    let bias_col = _mm256_set1_epi32(1 << 16);
+    let zero = _mm256_setzero_si256();
+    // In-lane `vpshufb` masks: extract 8 even (Cb) or 8 odd (Cr) bytes into low 8 bytes of each
+    // 128-bit lane, zeroing the upper 8 bytes so `_mm256_cvtepu8_epi16` / `unpacklo_epi8` widens
+    // directly to `i16` for both block `i` (low lane) and block `i + 1` (high lane).
+    let shuf_cb = _mm256_setr_epi8(
+        0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14, -1,
+        0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14, -1,
+    );
+    let shuf_cr = _mm256_setr_epi8(
+        1, -1, 3, -1, 5, -1, 7, -1, 9, -1, 11, -1, 13, -1, 15, -1,
+        1, -1, 3, -1, 5, -1, 7, -1, 9, -1, 11, -1, 13, -1, 15, -1,
+    );
+
+    let uv_ptr = uv.as_ptr();
+    let cb_ptr = out_cb.as_mut_ptr();
+    let cr_ptr = out_cr.as_mut_ptr();
+
+    let mut i = 0;
+    while i + 1 < blocks {
+        let mut r_cb = [_mm256_setzero_si256(); 8];
+        let mut r_cr = [_mm256_setzero_si256(); 8];
+        // SAFETY: `i + 1 < blocks`, so 32 bytes at `row * uv_stride + 16 * i` hold 8 CbCr pairs
+        // for block `i` (low 128b) and 8 CbCr pairs for block `i + 1` (high 128b).
+        unsafe {
+            let base = uv_ptr.add(16 * i);
+            for row in 0..8 {
+                let raw = _mm256_loadu_si256(base.add(row * uv_stride).cast());
+                r_cb[row] = _mm256_sub_epi16(_mm256_shuffle_epi8(raw, shuf_cb), c128);
+                r_cr[row] = _mm256_sub_epi16(_mm256_shuffle_epi8(raw, shuf_cr), c128);
+            }
+            for (mut r, dst_ptr, masks) in [
+                (r_cb, cb_ptr, &mut *masks_cb),
+                (r_cr, cr_ptr, &mut *masks_cr),
+            ] {
+                transpose_8x8_i16_x2(&mut r);
+                let row_out = fdct_1d_x2::<11>(r, bias_row);
+                let mut t = [_mm256_setzero_si256(); 8];
+                for u in 0..8 {
+                    t[u] = _mm256_packs_epi32(row_out[u].0, row_out[u].1);
+                }
+                transpose_8x8_i16_x2(&mut t);
+                let col_out = fdct_1d_x2::<17>(t, bias_col);
+
+                let mut pv = [_mm256_setzero_si256(); 8];
+                for v in 0..8 {
+                    pv[v] = quant_row_x2(col_out[v], v, half_ptr, recip_ptr);
+                }
+                let dst0 = dst_ptr.add(64 * i);
+                let dst1 = dst_ptr.add(64 * (i + 1));
+                let mut m0 = 0u64;
+                let mut m1 = 0u64;
+                macro_rules! emit_zz_pair {
+                    ($k:literal, $c0:literal, $c1:literal) => {{
+                        let pv0 = zz_chunk::<$c0>(&pv);
+                        let pv1 = zz_chunk::<$c1>(&pv);
+                        _mm_storeu_si128(dst0.add(8 * $c0).cast(), _mm256_castsi256_si128(pv0));
+                        _mm_storeu_si128(
+                            dst1.add(8 * $c0).cast(),
+                            _mm256_extracti128_si256::<1>(pv0),
+                        );
+                        _mm_storeu_si128(dst0.add(8 * $c1).cast(), _mm256_castsi256_si128(pv1));
+                        _mm_storeu_si128(
+                            dst1.add(8 * $c1).cast(),
+                            _mm256_extracti128_si256::<1>(pv1),
+                        );
+                        let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                        let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                        let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                        m0 |= u64::from(m & 0xFFFF) << (16 * $k);
+                        m1 |= u64::from(m >> 16) << (16 * $k);
+                    }};
+                }
+                emit_zz_pair!(0, 0, 1);
+                emit_zz_pair!(1, 2, 3);
+                emit_zz_pair!(2, 4, 5);
+                emit_zz_pair!(3, 6, 7);
+                masks[i] = m0;
+                masks[i + 1] = m1;
+            }
+        }
+        i += 2;
+    }
+
+    if i < blocks {
+        let mut r_cb = [_mm256_setzero_si256(); 8];
+        let mut r_cr = [_mm256_setzero_si256(); 8];
+        // SAFETY: `i < blocks`, so 16 bytes at `row * uv_stride + 16 * i` hold 8 CbCr pairs.
+        unsafe {
+            let base = uv_ptr.add(16 * i);
+            let shuf_cb128 = _mm256_castsi256_si128(shuf_cb);
+            let shuf_cr128 = _mm256_castsi256_si128(shuf_cr);
+            let c128_128 = _mm256_castsi256_si128(c128);
+            for row in 0..8 {
+                let raw = _mm_loadu_si128(base.add(row * uv_stride).cast());
+                r_cb[row] = _mm256_castsi128_si256(_mm_sub_epi16(
+                    _mm_shuffle_epi8(raw, shuf_cb128),
+                    c128_128,
+                ));
+                r_cr[row] = _mm256_castsi128_si256(_mm_sub_epi16(
+                    _mm_shuffle_epi8(raw, shuf_cr128),
+                    c128_128,
+                ));
+            }
+            for (mut r, dst_ptr, masks) in [
+                (r_cb, cb_ptr, &mut *masks_cb),
+                (r_cr, cr_ptr, &mut *masks_cr),
+            ] {
+                transpose_8x8_i16_x2(&mut r);
+                let row_out = fdct_1d_x2::<11>(r, bias_row);
+                let mut t = [_mm256_setzero_si256(); 8];
+                for u in 0..8 {
+                    t[u] = _mm256_packs_epi32(row_out[u].0, row_out[u].1);
+                }
+                transpose_8x8_i16_x2(&mut t);
+                let col_out = fdct_1d_x2::<17>(t, bias_col);
+
+                let mut pv = [_mm256_setzero_si256(); 8];
+                for v in 0..8 {
+                    pv[v] = quant_row_x2(col_out[v], v, half_ptr, recip_ptr);
+                }
+                let dst0 = dst_ptr.add(64 * i);
+                let mut m0 = 0u64;
+                macro_rules! emit_zz_single {
+                    ($k:literal, $c0:literal, $c1:literal) => {{
+                        let pv0 = zz_chunk::<$c0>(&pv);
+                        let pv1 = zz_chunk::<$c1>(&pv);
+                        _mm_storeu_si128(dst0.add(8 * $c0).cast(), _mm256_castsi256_si128(pv0));
+                        _mm_storeu_si128(dst0.add(8 * $c1).cast(), _mm256_castsi256_si128(pv1));
+                        let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                        let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                        let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                        m0 |= u64::from(m & 0xFFFF) << (16 * $k);
+                    }};
+                }
+                emit_zz_single!(0, 0, 1);
+                emit_zz_single!(1, 2, 3);
+                emit_zz_single!(2, 4, 5);
+                emit_zz_single!(3, 6, 7);
+                masks[i] = m0;
+            }
+        }
+    }
+}
+
 /// `GATHER[o][c]`: the shuffle that takes channel `c` of 16 pixels of `BPP` bytes from the `o`th
 /// 16 of their bytes (nothing, from those past the pixels).
 const fn gather(bpp: usize, offsets: [usize; 3]) -> [[[u8; 16]; 3]; 4] {
