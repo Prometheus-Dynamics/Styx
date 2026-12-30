@@ -89,6 +89,8 @@ pub const VE_AVC_MB_INFO: u32 = 0xbc0;
 
 // Allowed bitfields / masks (verbatim from Lemnos `kernel/rs/regjob_ve.rs`).
 pub const VE_MODE_ENC: u32 = 1 << 7;
+pub const VE_MODE_ISP: u32 = 1 << 6;
+pub const VE_MODE_MASK: u32 = VE_MODE_ENC | VE_MODE_ISP;
 pub const VE_TRIGGER_ENCODE: u32 = 0x8;
 pub const VE_TRIGGER_PUT_BITS_MASK: u32 = 0x1f01;
 pub const VE_FMT_SHIFT: u32 = 29;
@@ -489,7 +491,7 @@ pub fn build_h264_work(spec: &VeJobSpec, out: &mut [u8]) -> Result<usize, CodecE
         push(writes, wi, VE_AVC_TRIGGER, pb.trigger_word());
     };
 
-    push(&mut writes, &mut wi, VE_ENC_TOP_MODE, VE_MODE_ENC);
+    push(&mut writes, &mut wi, VE_ENC_TOP_MODE, VE_MODE_ENC | VE_MODE_ISP);
     push(&mut writes, &mut wi, VE_ISP_INPUT_SIZE, (mb_w << 16) | mb_h);
     push(&mut writes, &mut wi, VE_ISP_INPUT_STRIDE, mb_stride << 16);
     push(&mut writes, &mut wi, VE_ISP_CTRL, spec.format.ctrl_word());
@@ -941,6 +943,7 @@ pub const fn align_ve(v: usize) -> usize {
 /// pool, staging NV12 input into the pool with 256-byte alignment and returning the parsed
 /// `(irq_status, avc_status, vle_length_bits)` and Annex-B output (SPS/PPS + slice) or the exact
 /// hardware error.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_live_idr(
     session: &mut crate::LiveSession,
     y: &[u8],
@@ -952,6 +955,47 @@ pub fn encode_live_idr(
     qp: u8,
     timeout_ms: u32,
 ) -> Result<A733HwResult, CodecError> {
+    let mut sets = ParameterSets::new();
+    let mut annexb = Vec::new();
+    let (irq_status, avc_status, vle_length_bits) = encode_live_idr_into(
+        session,
+        y,
+        uv,
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        qp,
+        timeout_ms,
+        &mut sets,
+        &mut annexb,
+    )?;
+    Ok(A733HwResult {
+        irq_status,
+        avc_status,
+        vle_length_bits,
+        annexb,
+    })
+}
+
+/// Same as [`encode_live_idr`], but reuses caller-owned `sets` and `annexb` across frames to
+/// avoid per-frame `ParameterSets` setup and output `Vec` allocations.
+///
+/// Returns `(irq_status, avc_status, vle_length_bits)` on success with `annexb` populated.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_live_idr_into(
+    session: &mut crate::LiveSession,
+    y: &[u8],
+    uv: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_stride: usize,
+    qp: u8,
+    timeout_ms: u32,
+    sets: &mut ParameterSets,
+    annexb: &mut Vec<u8>,
+) -> Result<(u32, u32, u32), CodecError> {
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let stride_px = mb_w * 16;
@@ -1070,9 +1114,9 @@ pub fn encode_live_idr(
         )));
     }
 
-    let mut sets = ParameterSets::new();
     let header = sets.write(width as usize, height as usize)?;
-    let mut annexb = Vec::with_capacity(header.len() + slice_bytes);
+    annexb.clear();
+    annexb.reserve(header.len() + slice_bytes);
     annexb.extend_from_slice(header);
     {
         let read = vle_lease
@@ -1086,12 +1130,7 @@ pub fn encode_live_idr(
         annexb.extend_from_slice(data);
     }
 
-    Ok(A733HwResult {
-        irq_status,
-        avc_status,
-        vle_length_bits,
-        annexb,
-    })
+    Ok((irq_status, avc_status, vle_length_bits))
 }
 
 /// Allwinner A733 `cedar-ve2` H.264 encoder implementing [`styx_codec_api::Encoder`].
@@ -1216,7 +1255,14 @@ impl A733VeH264Encoder {
         let output_buf =
             u32::try_from(output.buffer_index()).map_err(|_| rejected("output buffer index"))?;
         let room_offset = u32::try_from(room.offset).map_err(|_| rejected("output offset"))?;
-        let room_len = u32::try_from(room.len).map_err(|_| rejected("output length"))?;
+        let room_len =
+            u32::try_from(room.len).map_err(|_| rejected("output length"))? & !(VE_ALIGN - 1);
+        if room_len == 0 {
+            return Err(rejected(format!(
+                "output length {} rounds down to 0 at {VE_ALIGN}-byte alignment",
+                room.len
+            )));
+        }
         let luma_offset = u32::try_from(luma.offset).map_err(|_| rejected("luma offset"))?;
         let luma_len = u32::try_from(luma.len).map_err(|_| rejected("luma length"))?;
         let chroma_offset = u32::try_from(chroma.offset).map_err(|_| rejected("chroma offset"))?;
@@ -1469,7 +1515,7 @@ mod tests {
         // Verify every register write satisfies Lemnos `kernel/rs/regjob_ve.rs` plain masks.
         let allowed_mask = |reg: u32| -> Option<u32> {
             match reg {
-                VE_ENC_TOP_MODE => Some(VE_MODE_ENC),
+                VE_ENC_TOP_MODE => Some(VE_MODE_ENC | VE_MODE_ISP),
                 VE_ISP_INPUT_SIZE => Some((VE_MB_MASK << 16) | VE_MB_MASK),
                 VE_ISP_INPUT_STRIDE => Some(VE_MB_MASK << 16),
                 VE_ISP_CTRL => Some(0x7 << VE_FMT_SHIFT),
@@ -1482,6 +1528,7 @@ mod tests {
                 _ => None,
             }
         };
+        let mut saw_mode = None;
         let mut saw_motion_est = None;
         let mut saw_vle_offset = None;
         for chunk in items[0].1.chunks_exact(8) {
@@ -1493,6 +1540,9 @@ mod tests {
                 0,
                 "reg 0x{reg:x} value 0x{val:08x} exceeds mask 0x{mask:08x}"
             );
+            if reg == VE_ENC_TOP_MODE {
+                saw_mode = Some(val);
+            }
             if reg == VE_AVC_MOTION_EST {
                 saw_motion_est = Some(val);
             }
@@ -1500,6 +1550,7 @@ mod tests {
                 saw_vle_offset = Some(val);
             }
         }
+        assert_eq!(saw_mode, Some(VE_MODE_ENC | VE_MODE_ISP));
         assert_eq!(saw_motion_est, Some(VE_MOTION_EST_DEFAULT));
         assert_eq!(saw_vle_offset, Some(0));
 
