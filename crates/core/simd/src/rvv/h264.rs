@@ -150,6 +150,7 @@ pub(crate) unsafe fn sad_avg16_limit_rvv(
             asm!(
                 ".option push",
                 ".option arch, +v",
+                "csrwi vxrm, 0",
                 "vsetivli zero, 16, e16, m2, ta, ma",
                 "vmv.v.i v12, 0",
                 "li {cnt}, 4",
@@ -158,12 +159,8 @@ pub(crate) unsafe fn sad_avg16_limit_rvv(
                 "vle8.v v6, ({s})",
                 "vle8.v v8, ({a})",
                 "vle8.v v9, ({b})",
-                // Exact rounded-up average `(a + b + 1) >> 1` with `vxrm = rnu` (0) or explicit widening.
-                "vwaddu.vv v14, v8, v9",
-                "vsetivli zero, 16, e16, m2, ta, ma",
-                "vadd.vi v14, v14, 1",
-                "vnsrl.wi v10, v14, 1",
-                "vsetivli zero, 16, e8, m1, ta, ma",
+                // Exact rounded-up average `(a + b + 1) >> 1` with `vxrm = rnu` (0).
+                "vaaddu.vv v10, v8, v9",
                 "vmaxu.vv v8, v6, v10",
                 "vminu.vv v9, v6, v10",
                 "vsub.vv v8, v8, v9",
@@ -187,7 +184,7 @@ pub(crate) unsafe fn sad_avg16_limit_rvv(
                 cnt = out(reg) _,
                 sum = out(reg) partial,
                 out("v6") _, out("v8") _, out("v9") _, out("v10") _,
-                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v12") _, out("v13") _,
                 out("v16") _, out("v17") _,
                 options(nostack, readonly),
             );
