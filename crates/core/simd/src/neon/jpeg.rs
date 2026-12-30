@@ -396,9 +396,12 @@ unsafe fn fdct_quant_finish_block<const ZIGZAG_OUT: bool>(
         let q1_ptr = quant.q1_mask.as_ptr();
         let mut qrows = [r[0]; 8];
         for v in 0..8 {
-            // `col_acc` already includes `bias_col = 1 << 16`, so `vshrn_n_s32::<17>` matches
-            // arithmetic `>> 17` and fits exact `i16` (`|F| <= 1025`).
-            let f16 = vshrn_high_n_s32::<17>(vshrn_n_s32::<17>(col_acc[v].0), col_acc[v].1);
+            // `col_acc` already includes `bias_col = 1 << 16`; `vshrn_*_n_s32` requires shift in
+            // `1..=16`, so split arithmetic `>> 17` as `(x >> 1) >> 16` (bit-exact `i16`).
+            let f16 = vshrn_high_n_s32::<16>(
+                vshrn_n_s32::<16>(vshrq_n_s32::<1>(col_acc[v].0)),
+                vshrq_n_s32::<1>(col_acc[v].1),
+            );
             let qr = quant8_s16(
                 f16,
                 vld1q_s16(half_ptr.add(8 * v)),
