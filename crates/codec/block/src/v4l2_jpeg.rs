@@ -8,7 +8,7 @@
 //! All kernel ioctls and mappings go through `lemnos_linux_sys`: no `unsafe` in this module.
 
 use std::fs::{self, File};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use lemnos_linux_sys::v4l2::{
 };
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Encoder};
 use styx_format::{FourCc, MediaFormat};
-use styx_frame::{FrameEntry, FrameLease, Layouts, PlaneLayout};
+use styx_frame::{FrameEntry, FrameLease, Layouts, MemoryKind, PlaneLayout};
 
 /// Name under which the V4L2 M2M JPEG encoder registers in `styx-codec-api`.
 pub const NAME: &str = "jpeg-v4l2-m2m";
@@ -234,6 +234,7 @@ struct ActiveSession {
     width: u32,
     height: u32,
     input_fourcc: u32,
+    out_memory: Memory,
     out_planes: Vec<PlaneFormat>,
     in_maps: Vec<Mapping>,
     out_map: Mapping,
@@ -249,6 +250,9 @@ pub struct V4l2JpegEncoder {
     quality: u8,
     timeout: Duration,
     session: Option<ActiveSession>,
+    dmabuf_rejected: bool,
+    dmabuf_frames: u64,
+    mmap_frames: u64,
 }
 
 impl std::fmt::Debug for V4l2JpegEncoder {
@@ -305,7 +309,22 @@ impl V4l2JpegEncoder {
             quality,
             timeout: DEFAULT_TIMEOUT,
             session: None,
+            dmabuf_rejected: false,
+            dmabuf_frames: 0,
+            mmap_frames: 0,
         })
+    }
+
+    /// `(dmabuf_frames, mmap_frames)` encoded since construction.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64) {
+        (self.dmabuf_frames, self.mmap_frames)
+    }
+
+    /// Whether the driver previously rejected `V4L2_MEMORY_DMABUF` on the output queue.
+    #[must_use]
+    pub fn dmabuf_rejected(&self) -> bool {
+        self.dmabuf_rejected
     }
 
     /// Metadata of the opened V4L2 node.
@@ -346,15 +365,25 @@ impl V4l2JpegEncoder {
             }
             drop(sess.in_maps);
             drop(sess.out_map);
-            let _ = v4l2::reqbufs(self.file.as_fd(), out_type, Memory::Mmap, 0);
+            let _ = v4l2::reqbufs(self.file.as_fd(), out_type, sess.out_memory, 0);
             let _ = v4l2::reqbufs(self.file.as_fd(), cap_type, Memory::Mmap, 0);
         }
     }
 
     fn ensure_configured(&mut self, width: u32, height: u32) -> Result<(), CodecError> {
+        self.ensure_configured_with(width, height, Memory::Mmap)
+    }
+
+    fn ensure_configured_with(
+        &mut self,
+        width: u32,
+        height: u32,
+        out_memory: Memory,
+    ) -> Result<(), CodecError> {
         if let Some(sess) = &self.session
             && sess.width == width
             && sess.height == height
+            && sess.out_memory == out_memory
         {
             return Ok(());
         }
@@ -468,15 +497,23 @@ impl V4l2JpegEncoder {
             let _ = v4l2::streamoff(fd, out_type);
             let _ = v4l2::streamoff(fd, cap_type);
             let _ = v4l2::reqbufs(fd, cap_type, Memory::Mmap, 0);
-            let _ = v4l2::reqbufs(fd, out_type, Memory::Mmap, 0);
+            let _ = v4l2::reqbufs(fd, out_type, out_memory, 0);
         };
 
-        let req_out = v4l2::reqbufs(fd, out_type, Memory::Mmap, 1)
-            .map_err(|e| CodecError::Failed(format!("{NAME}: output REQBUFS: {e}")))?;
+        let req_out = v4l2::reqbufs(fd, out_type, out_memory, 1).map_err(|e| {
+            if out_memory == Memory::DmaBuf {
+                CodecError::Unavailable(format!("{NAME}: output REQBUFS(DMABUF): {e}"))
+            } else {
+                CodecError::Failed(format!("{NAME}: output REQBUFS: {e}"))
+            }
+        })?;
         if req_out.count == 0 {
-            return Err(CodecError::Failed(format!(
-                "{NAME}: output queue granted 0 buffers"
-            )));
+            let msg = format!("{NAME}: output queue granted 0 buffers");
+            return Err(if out_memory == Memory::DmaBuf {
+                CodecError::Unavailable(msg)
+            } else {
+                CodecError::Failed(msg)
+            });
         }
         let req_cap = match v4l2::reqbufs(fd, cap_type, Memory::Mmap, 1) {
             Ok(r) => r,
@@ -492,24 +529,27 @@ impl V4l2JpegEncoder {
             )));
         }
 
-        let out_info = match v4l2::querybuf(fd, out_type, 0, out_planes.len() as u32) {
-            Ok(info) => info,
-            Err(e) => {
-                release_queues();
-                return Err(CodecError::Failed(format!(
-                    "{NAME}: output QUERYBUF (planes={}): {e}",
-                    out_planes.len()
-                )));
-            }
-        };
-        let mut in_maps = Vec::with_capacity(out_info.num_planes as usize);
-        for p in &out_info.planes[..out_info.num_planes as usize] {
-            match Mapping::new(fd, p.length as usize, u64::from(p.offset), true) {
-                Ok(map) => in_maps.push(map),
+        let mut in_maps = Vec::new();
+        if out_memory == Memory::Mmap {
+            let out_info = match v4l2::querybuf(fd, out_type, 0, out_planes.len() as u32) {
+                Ok(info) => info,
                 Err(e) => {
-                    drop(in_maps);
                     release_queues();
-                    return Err(CodecError::Failed(format!("{NAME}: mmap output buf: {e}")));
+                    return Err(CodecError::Failed(format!(
+                        "{NAME}: output QUERYBUF (planes={}): {e}",
+                        out_planes.len()
+                    )));
+                }
+            };
+            in_maps.reserve(out_info.num_planes as usize);
+            for p in &out_info.planes[..out_info.num_planes as usize] {
+                match Mapping::new(fd, p.length as usize, u64::from(p.offset), true) {
+                    Ok(map) => in_maps.push(map),
+                    Err(e) => {
+                        drop(in_maps);
+                        release_queues();
+                        return Err(CodecError::Failed(format!("{NAME}: mmap output buf: {e}")));
+                    }
                 }
             }
         }
@@ -555,12 +595,177 @@ impl V4l2JpegEncoder {
             width,
             height,
             input_fourcc,
+            out_memory,
             out_planes,
             in_maps,
             out_map,
             cap_num_planes,
             streaming: true,
         });
+        Ok(())
+    }
+
+    /// Zero-copy NV12 encode from an imported `V4L2_MEMORY_DMABUF` file descriptor (for
+    /// `rock-5c` VEPU121 & `zero-3e`). Returns `Err(CodecError::Unavailable(_))` when the
+    /// driver or negotiated format cannot import the DMA-BUF so callers can fall back cleanly to
+    /// [`Self::encode_nv12`] (`Memory::Mmap`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_nv12_dmabuf(
+        &mut self,
+        dmabuf_fd: BorrowedFd<'_>,
+        buf_len: usize,
+        y_offset: u32,
+        uv_offset: u32,
+        width: u32,
+        height: u32,
+        y_stride: u32,
+        uv_stride: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if self.dmabuf_rejected {
+            return Err(CodecError::Unavailable(format!(
+                "{NAME}: driver previously rejected V4L2_MEMORY_DMABUF"
+            )));
+        }
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(CodecError::Rejected(format!(
+                "{NAME}: invalid NV12 dimensions {width}x{height}"
+            )));
+        }
+        let y_bytes = y_stride
+            .checked_mul(height)
+            .ok_or_else(|| CodecError::Rejected(format!("{NAME}: Y plane size overflow")))?;
+        let uv_bytes = uv_stride
+            .checked_mul(height / 2)
+            .ok_or_else(|| CodecError::Rejected(format!("{NAME}: UV plane size overflow")))?;
+        let input_fourcc = self.node.input_fourcc;
+        if input_fourcc == FMT_NV12 {
+            let expected_uv = y_offset.saturating_add(y_bytes);
+            if uv_offset != expected_uv {
+                return Err(CodecError::Unavailable(format!(
+                    "{NAME}: non-contiguous NV12 DMA-BUF (uv_offset={uv_offset} != {expected_uv})"
+                )));
+            }
+            if !self.node.multiplanar && y_offset != 0 {
+                return Err(CodecError::Unavailable(format!(
+                    "{NAME}: single-planar DMA-BUF requires y_offset=0 (got {y_offset})"
+                )));
+            }
+        } else if input_fourcc != FMT_NV12M {
+            return Err(CodecError::Unavailable(format!(
+                "{NAME}: negotiated format 0x{input_fourcc:08x} requires CPU deinterleave"
+            )));
+        }
+        let buf_len_u32 = u32::try_from(buf_len)
+            .map_err(|_| CodecError::Rejected(format!("{NAME}: DMA-BUF length overflow")))?;
+        if u64::from(y_offset) + u64::from(y_bytes) > u64::from(buf_len_u32)
+            || u64::from(uv_offset) + u64::from(uv_bytes) > u64::from(buf_len_u32)
+        {
+            return Err(CodecError::Rejected(format!(
+                "{NAME}: NV12 planes exceed DMA-BUF length {buf_len_u32}"
+            )));
+        }
+
+        if let Err(err) = self.ensure_configured_with(width, height, Memory::DmaBuf) {
+            if matches!(err, CodecError::Unavailable(_)) {
+                self.dmabuf_rejected = true;
+            }
+            return Err(err);
+        }
+
+        let (out_type, cap_type) = self.queue_types();
+        let sess = self.session.as_ref().expect("configured");
+        let fd = self.file.as_fd();
+
+        let cap_plane = [QueuePlane {
+            memory: PlaneMemory::Mmap,
+            length: sess.out_map.len() as u32,
+            bytes_used: 0,
+            data_offset: 0,
+        }];
+        v4l2::qbuf(fd, cap_type, Memory::Mmap, 0, &cap_plane, Duration::ZERO)
+            .map_err(|e| CodecError::Failed(format!("{NAME}: capture QBUF: {e}")))?;
+
+        let mut in_qplanes = [QueuePlane {
+            memory: PlaneMemory::Dmabuf(dmabuf_fd),
+            length: buf_len_u32,
+            bytes_used: 0,
+            data_offset: 0,
+        }; MAX_PLANES];
+        let num_in_planes = match sess.input_fourcc {
+            FMT_NV12 => {
+                in_qplanes[0].bytes_used = y_bytes + uv_bytes;
+                in_qplanes[0].data_offset = if self.node.multiplanar { y_offset } else { 0 };
+                1usize
+            }
+            FMT_NV12M => {
+                in_qplanes[0].bytes_used = y_bytes;
+                in_qplanes[0].data_offset = y_offset;
+                in_qplanes[1].bytes_used = uv_bytes;
+                in_qplanes[1].data_offset = uv_offset;
+                2usize
+            }
+            _ => unreachable!("checked above"),
+        };
+
+        if let Err(e) = v4l2::qbuf(
+            fd,
+            out_type,
+            Memory::DmaBuf,
+            0,
+            &in_qplanes[..num_in_planes],
+            Duration::ZERO,
+        ) {
+            self.dmabuf_rejected = true;
+            self.teardown();
+            return Err(CodecError::Unavailable(format!(
+                "{NAME}: output QBUF(DMABUF): {e}"
+            )));
+        }
+
+        let revents = poll_one(fd, POLLIN | POLLOUT, Some(self.timeout))
+            .map_err(|e| CodecError::Failed(format!("{NAME}: poll: {e}")))?;
+        if revents == 0 {
+            return Err(CodecError::Failed(format!(
+                "{NAME}: encode timed out after {:?}",
+                self.timeout
+            )));
+        }
+
+        let mut cap_dq = None;
+        let mut out_dq = false;
+        let deadline = std::time::Instant::now() + self.timeout;
+        while cap_dq.is_none() || !out_dq {
+            if cap_dq.is_none() {
+                cap_dq = v4l2::dqbuf(fd, cap_type, Memory::Mmap, sess.cap_num_planes)
+                    .map_err(|e| CodecError::Failed(format!("{NAME}: capture DQBUF: {e}")))?;
+            }
+            if !out_dq {
+                out_dq = v4l2::dqbuf(fd, out_type, Memory::DmaBuf, num_in_planes as u32)
+                    .map_err(|e| CodecError::Failed(format!("{NAME}: output DQBUF(DMABUF): {e}")))?
+                    .is_some();
+            }
+            if cap_dq.is_none() || !out_dq {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(CodecError::Failed(format!("{NAME}: DQBUF timed out")));
+                };
+                let _ = poll_one(fd, POLLIN | POLLOUT, Some(rem));
+            }
+        }
+
+        let dq = cap_dq.expect("dequeued");
+        if dq.flags & BUF_FLAG_ERROR != 0 {
+            return Err(CodecError::Failed(format!(
+                "{NAME}: hardware flagged BUF_FLAG_ERROR"
+            )));
+        }
+        let range = payload_range(dq.bytes_used[0], dq.data_offset[0], sess.out_map.len())
+            .map_err(|e| CodecError::Failed(format!("{NAME}: {e}")))?;
+        let raw = &sess.out_map.as_slice()[range];
+        let valid_len = trim_and_validate_jpeg(raw)?;
+        out.clear();
+        out.extend_from_slice(&raw[..valid_len]);
+        self.dmabuf_frames += 1;
         Ok(())
     }
 
@@ -767,6 +972,7 @@ impl V4l2JpegEncoder {
         let valid_len = trim_and_validate_jpeg(raw)?;
         out.clear();
         out.extend_from_slice(&raw[..valid_len]);
+        self.mmap_frames += 1;
         Ok(())
     }
 }
@@ -800,18 +1006,53 @@ impl<M> Encoder<M> for V4l2JpegEncoder {
             format.resolution.width.get() as usize,
             format.resolution.height.get() as usize,
         );
-        let read = input
-            .read()
-            .ok_or_else(|| CodecError::Failed(format!("{NAME}: input frame not readable")))?;
-        let y = read
-            .plane(0)
-            .ok_or_else(|| CodecError::Rejected(format!("{NAME}: missing Y plane")))?;
-        let uv = read
-            .plane(1)
-            .ok_or_else(|| CodecError::Rejected(format!("{NAME}: missing UV plane")))?;
         let mut jpeg = Vec::new();
-        self.encode_nv12(y.data, uv.data, width, height, y.stride, uv.stride, &mut jpeg)?;
-        drop(read);
+        let mut encoded_dmabuf = false;
+        if !self.dmabuf_rejected
+            && input.memory_kind() == MemoryKind::Dmabuf
+            && let Some(fd) = input.memory().fd()
+            && let (Some(y_layout), Some(uv_layout)) = (
+                input.entry().layouts.first(),
+                input.entry().layouts.get(1),
+            )
+            && let (Ok(y_off), Ok(uv_off), Ok(y_str), Ok(uv_str)) = (
+                u32::try_from(y_layout.offset),
+                u32::try_from(uv_layout.offset),
+                u32::try_from(y_layout.stride),
+                u32::try_from(uv_layout.stride),
+            )
+        {
+            match self.encode_nv12_dmabuf(
+                fd,
+                input.memory().len(),
+                y_off,
+                uv_off,
+                width as u32,
+                height as u32,
+                y_str,
+                uv_str,
+                &mut jpeg,
+            ) {
+                Ok(()) => encoded_dmabuf = true,
+                Err(CodecError::Unavailable(_)) => {
+                    // Driver does not support V4L2_MEMORY_DMABUF on this queue/format; fall back
+                    // automatically to Memory::Mmap below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !encoded_dmabuf {
+            let read = input
+                .read()
+                .ok_or_else(|| CodecError::Failed(format!("{NAME}: input frame not readable")))?;
+            let y = read
+                .plane(0)
+                .ok_or_else(|| CodecError::Rejected(format!("{NAME}: missing Y plane")))?;
+            let uv = read
+                .plane(1)
+                .ok_or_else(|| CodecError::Rejected(format!("{NAME}: missing UV plane")))?;
+            self.encode_nv12(y.data, uv.data, width, height, y.stride, uv.stride, &mut jpeg)?;
+        }
 
         let room = *output
             .entry()

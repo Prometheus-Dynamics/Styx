@@ -120,6 +120,55 @@ pub fn vepu540_facts() -> Result<EncoderFacts, CodecError> {
     })
 }
 
+/// The VEPU541's facts (same register map as VEPU540).
+pub fn vepu541_facts() -> Result<EncoderFacts, CodecError> {
+    vepu540_facts()
+}
+
+/// VEPU580 (RK3588/RK3588S) H.264 scratch write targets (`ADR_RFPW_H`, `ADR_RFPW_B`, `ADR_DSPW`),
+/// using `lemnos_driver_rkvenc::vepu580_h264::pic` register coordinates.
+pub const VEPU580_INTRA_SCRATCH: &[Scratch] = &[
+    Scratch {
+        register: lemnos_driver_rkvenc::vepu580_h264::pic::reg0163::RFPW_H_ADDR,
+        bytes: vepu540::rfpw_header_bytes,
+    },
+    Scratch {
+        register: lemnos_driver_rkvenc::vepu580_h264::pic::reg0164::RFPW_B_ADDR,
+        bytes: vepu540::rfpw_body_bytes,
+    },
+    Scratch {
+        register: lemnos_driver_rkvenc::vepu580_h264::pic::reg0169::DSPW_ADDR,
+        bytes: vepu540::dspw_bytes,
+    },
+];
+
+/// The VEPU580's (RK3588/RK3588S) facts, using `lemnos_driver_rkvenc::vepu580_h264` register
+/// coordinates alongside [`vepu540_facts`] and [`vepu541_facts`].
+///
+/// Note: `RkvencH264` currently builds jobs with `vepu541_h264::RegisterSet`; these facts carry
+/// the VEPU580 `Region::Class(1)` coordinates ready for a `vepu580_h264::RegisterSet` runner.
+///
+/// # Errors
+///
+/// Never fails.
+pub fn vepu580_facts() -> Result<EncoderFacts, CodecError> {
+    use lemnos_driver_rkvenc::vepu580_h264::pic;
+    Ok(EncoderFacts {
+        source_nv12: vepu540::SRC_CFMT_NV12,
+        standard_h264: vepu540::ENC_STND_H264,
+        bitstream_base: pic::reg0173::BSBB_ADDR,
+        bitstream_top: pic::reg0172::BSBT_ADDR,
+        bitstream_read: pic::reg0174::BSBR_ADDR,
+        bitstream_start: pic::reg0175::ADR_BSBS,
+        writes_slice_header: true,
+        pic_d8_m1: vepu540::pic_d8_m1,
+        fill: vepu540::pic_fill,
+        scratch: VEPU580_INTRA_SCRATCH,
+        start: &[],
+        apply_defaults: None,
+    })
+}
+
 /// Total scratch buffer size (in bytes) required by `facts.scratch` for a `width` x `height`
 /// NV12 picture, including each target's register alignment.
 #[must_use]
