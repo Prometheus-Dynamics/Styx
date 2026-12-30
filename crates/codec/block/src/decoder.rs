@@ -34,8 +34,13 @@ use crate::work::{self, Job, Setup, Stamps};
 pub const NAME: &str = "hevc-v4l2-stateless";
 
 /// Broadcom SAND128 tiled NV12 (`V4L2_PIX_FMT_NV12_COL128`), 1-plane, width aligned to 128 and
-/// height aligned to 16. Used by BCM2712 `rpi-hevc-dec`.
+/// height aligned to 16. Used by downstream BCM2712 `rpi-hevc-dec`.
 pub const NC12: FourCc = FourCc::new(*b"NC12");
+
+/// Upstream Linux `V4L2_PIX_FMT_NV12MT_COL128` (`Nc12`), 2-plane SAND128 tiled NV12 (separate Y
+/// and CbCr buffers), width aligned to 128 and height aligned to 16. Used by mainline
+/// `rpi-hevc-dec`.
+pub const NC12_MPLANE: FourCc = FourCc::new(*b"Nc12");
 
 /// A block session: where a decode job runs. The live one is the Lemnos job stream; tests use a
 /// simulated one.
@@ -139,46 +144,65 @@ impl HevcDecoder {
             _ => Err(CodecError::Rejected("the stream has no SPS and PPS".into())),
         }
     }
-}
 
-impl std::fmt::Debug for HevcDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HevcDecoder")
-            .field("link", &self.link)
-            .finish()
+    /// Decodes one IDR slice into a 2-plane capture picture (`NC12_MPLANE` / `Nc12`), with `output_y`
+    /// carrying memory plane 0 (luma) and `output_uv` carrying memory plane 1 (chroma).
+    pub fn decode_mplane<M>(
+        &mut self,
+        input: &FrameLease<M>,
+        output_y: &mut FrameLease<M>,
+        output_uv: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        let code_y = output_y.format().code;
+        let code_uv = output_uv.format().code;
+        if code_y != NC12_MPLANE || code_uv != NC12_MPLANE {
+            return Err(rejected(format!(
+                "decode_mplane requires {NC12_MPLANE} outputs, got {code_y} and {code_uv}"
+            )));
+        }
+        let plane1 = u32::try_from(output_uv.buffer_index())
+            .map_err(|_| rejected("chroma picture buffer number"))?;
+        self.decode_planes(input, output_y, Some(plane1))
     }
-}
 
-/// The reason a frame is refused: its input is not an IDR slice the parameter sets describe.
-fn rejected(what: impl std::fmt::Display) -> CodecError {
-    CodecError::Rejected(what.to_string())
-}
-
-impl<M> Codec<M> for HevcDecoder {
-    fn descriptor(&self) -> &CodecDescriptor {
-        &self.descriptor
-    }
-}
-
-impl<M> Decoder<M> for HevcDecoder {
-    fn decode(
+    fn decode_planes<M>(
         &mut self,
         input: &FrameLease<M>,
         output: &mut FrameLease<M>,
+        picture_plane1: Option<u32>,
     ) -> Result<(), CodecError> {
         let Some(sets) = self.sets.as_ref() else {
             return Err(rejected("no parameter sets: call set_parameter_sets first"));
         };
         let format = output.format();
-        if format.code != FourCc::NV12 && format.code != NC12 {
+        if format.code != FourCc::NV12 && format.code != NC12 && format.code != NC12_MPLANE {
             return Err(rejected(format!("picture format {}", format.code)));
         }
+        let planes = if format.code == NC12_MPLANE {
+            if picture_plane1.is_none() {
+                return Err(rejected(format!(
+                    "{NC12_MPLANE} requires 2 capture plane buffers; use decode_mplane"
+                )));
+            }
+            2
+        } else {
+            if picture_plane1.is_some() {
+                return Err(rejected(format!(
+                    "picture format {} takes 1 capture plane buffer",
+                    format.code
+                )));
+            }
+            1
+        };
         let (width, height) = (
             format.resolution.width.get(),
             format.resolution.height.get(),
         );
         let picture =
             u32::try_from(output.buffer_index()).map_err(|_| rejected("picture buffer number"))?;
+        if picture_plane1 == Some(picture) {
+            return Err(rejected("capture planes must use distinct buffers"));
+        }
 
         // The slice: the input's first NAL unit, with its start code, at the buffer's start.
         let au = input
@@ -242,12 +266,13 @@ impl<M> Decoder<M> for HevcDecoder {
                 width,
                 height,
                 picture: format.code.to_u32(),
-                planes: 1,
+                planes,
             },
             stamp_ns,
             source,
             source_len: u32::try_from(source_len).map_err(|_| rejected("slice length"))?,
             picture,
+            picture_plane1,
             controls: &controls,
         };
         let len = work::build(&mut self.work, &job)
@@ -258,6 +283,35 @@ impl<M> Decoder<M> for HevcDecoder {
         let result = self.link.run(&work[..len]);
         self.work = work;
         result
+    }
+}
+
+impl std::fmt::Debug for HevcDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HevcDecoder")
+            .field("link", &self.link)
+            .finish()
+    }
+}
+
+/// The reason a frame is refused: its input is not an IDR slice the parameter sets describe.
+fn rejected(what: impl std::fmt::Display) -> CodecError {
+    CodecError::Rejected(what.to_string())
+}
+
+impl<M> Codec<M> for HevcDecoder {
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.descriptor
+    }
+}
+
+impl<M> Decoder<M> for HevcDecoder {
+    fn decode(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        self.decode_planes(input, output, None)
     }
 }
 

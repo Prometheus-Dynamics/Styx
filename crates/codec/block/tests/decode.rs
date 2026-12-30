@@ -361,3 +361,68 @@ fn hevc_decoder_accepts_nc12_output_format() {
     assert_eq!(word(setup, 3), styx_block::decoder::NC12.to_u32());
     assert_eq!(word(setup, 4), 1);
 }
+
+#[test]
+fn hevc_decoder_accepts_nc12_mplane_two_plane_output() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut decoder = decoder(&state);
+    decoder.set_parameter_sets(STREAM).unwrap();
+    let au = idr_access_unit();
+    let (w, h) = (320u32, 240u32);
+    let aligned_w = (w as usize).next_multiple_of(128);
+    let aligned_h = (h as usize).next_multiple_of(16);
+    let y_len = aligned_w * aligned_h;
+    let c_len = aligned_w * aligned_h / 2;
+    let pool = pool(y_len);
+    let in_fmt = MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).unwrap());
+    let in_layout = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).unwrap();
+    let mut input = pool
+        .acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layout))
+        .unwrap();
+    input.write().unwrap().bytes()[..au.len()].copy_from_slice(&au);
+
+    let out_fmt =
+        MediaFormat::with_defaults(styx_block::decoder::NC12_MPLANE, Resolution::new(w, h).unwrap());
+    let y_layout = Layouts::new(&[PlaneLayout::new(0, aligned_w, y_len)]).unwrap();
+    let c_layout = Layouts::new(&[PlaneLayout::new(0, aligned_w, c_len)]).unwrap();
+    let mut out_y = pool
+        .acquire_at(1, FrameEntry::new(1, 0, out_fmt, y_layout))
+        .unwrap();
+    let mut out_c = pool
+        .acquire_at(2, FrameEntry::new(1, 0, out_fmt, c_layout))
+        .unwrap();
+
+    // Single-plane decode refuses 2-plane Nc12 before opening the session.
+    assert!(matches!(
+        decoder.decode(&input, &mut out_y),
+        Err(CodecError::Rejected(_))
+    ));
+    assert_eq!(state.lock().unwrap().opens, 0);
+
+    // Distinct Y and CbCr buffers succeed with planes = 2 and slots 1 & 2.
+    decoder.decode_mplane(&input, &mut out_y, &mut out_c).unwrap();
+    let state = state.lock().unwrap();
+    let seen = &state.jobs[0];
+    assert_eq!(seen.refs.len(), 3);
+    assert_eq!(
+        seen.refs.iter().find(|r| r.slot == SLOT_SOURCE).unwrap().buffer as usize,
+        input.buffer_index()
+    );
+    assert_eq!(
+        seen.refs.iter().find(|r| r.slot == SLOT_PICTURE).unwrap().buffer as usize,
+        out_y.buffer_index()
+    );
+    assert_eq!(
+        seen.refs
+            .iter()
+            .find(|r| r.slot == SLOT_PICTURE + 1)
+            .unwrap()
+            .buffer as usize,
+        out_c.buffer_index()
+    );
+    let setup = item(seen, TAG_SETUP);
+    assert_eq!(word(setup, 0), sys::PIX_FMT_HEVC_SLICE);
+    assert_eq!((word(setup, 1), word(setup, 2)), (w, h));
+    assert_eq!(word(setup, 3), styx_block::decoder::NC12_MPLANE.to_u32());
+    assert_eq!(word(setup, 4), 2);
+}

@@ -11,7 +11,9 @@
 //!   kernel's `struct` layout (see [`crate::hevc::controls`]).
 //! - Reference [`SLOT_SOURCE`]: the bitstream, from its first byte at the start of a stream
 //!   buffer (`offset` 0, `length` the bytes of the slice with its start code).
-//! - Reference [`SLOT_PICTURE`]: the buffer the picture is decoded into (one memory plane).
+//! - Reference [`SLOT_PICTURE`]: the buffer the picture's first memory plane is decoded into.
+//! - Reference `SLOT_PICTURE + 1` (optional): the buffer the picture's second memory plane is
+//!   decoded into, when `setup.planes == 2` (for example upstream `Nc12` / `V4L2_PIX_FMT_NV12MT_COL128`).
 //!
 //! A reference picture is not a slot. A decoder names it inside its controls, by the stamp of
 //! the job that decoded it (H.264's `reference_ts`), and the block finds that capture buffer
@@ -101,8 +103,10 @@ pub struct Job<'a> {
     pub source: u32,
     /// Bytes of the source the block reads: the slice with its start code.
     pub source_len: u32,
-    /// The stream buffer the picture is decoded into.
+    /// The stream buffer the picture's first memory plane is decoded into.
     pub picture: u32,
+    /// Optional stream buffer for the picture's second memory plane (`setup.planes == 2`).
+    pub picture_plane1: Option<u32>,
     /// Control id and its bytes, in the order the block gets them.
     pub controls: &'a [(u32, &'a [u8])],
 }
@@ -114,23 +118,33 @@ pub struct DoesNotFit;
 /// Writes `job`'s work into `out` and returns its length in bytes. Every reference comes before
 /// the items, as the work layout requires.
 pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
+    let expected_planes = if job.picture_plane1.is_some() { 2 } else { 1 };
+    if job.setup.planes != expected_planes {
+        return Err(DoesNotFit);
+    }
     let mut work = Builder::new(out).ok_or(DoesNotFit)?;
-    let refs = [
-        BufferRef {
-            slot: SLOT_SOURCE,
-            buffer: job.source,
-            offset: 0,
-            length: job.source_len,
-        },
-        BufferRef {
-            slot: SLOT_PICTURE,
-            buffer: job.picture,
+    work.reference(BufferRef {
+        slot: SLOT_SOURCE,
+        buffer: job.source,
+        offset: 0,
+        length: job.source_len,
+    })
+    .ok_or(DoesNotFit)?;
+    work.reference(BufferRef {
+        slot: SLOT_PICTURE,
+        buffer: job.picture,
+        offset: 0,
+        length: 0,
+    })
+    .ok_or(DoesNotFit)?;
+    if let Some(plane1) = job.picture_plane1 {
+        work.reference(BufferRef {
+            slot: SLOT_PICTURE + 1,
+            buffer: plane1,
             offset: 0,
             length: 0,
-        },
-    ];
-    for reference in refs {
-        work.reference(reference).ok_or(DoesNotFit)?;
+        })
+        .ok_or(DoesNotFit)?;
     }
     work.item(TAG_SETUP, &job.setup.to_bytes())
         .ok_or(DoesNotFit)?;
@@ -164,5 +178,63 @@ mod tests {
             last_us: u64::MAX / 1_000,
         };
         assert_eq!(stamps.advance(), None);
+    }
+
+    #[test]
+    fn build_emits_one_or_two_picture_plane_slots() {
+        use lemnos_contract_codec_block::work::Work;
+
+        let mut buf = [0u8; WORK_BYTES];
+        let one_plane = Job {
+            setup: Setup {
+                coded: 1,
+                width: 320,
+                height: 240,
+                picture: 2,
+                planes: 1,
+            },
+            stamp_ns: 1_000,
+            source: 0,
+            source_len: 128,
+            picture: 1,
+            picture_plane1: None,
+            controls: &[],
+        };
+        let n = build(&mut buf, &one_plane).unwrap();
+        let refs: Vec<_> = Work::parse(&buf[..n]).unwrap().refs().collect();
+        assert_eq!(refs.len(), 2);
+        assert_eq!((refs[0].slot, refs[0].buffer), (SLOT_SOURCE, 0));
+        assert_eq!((refs[1].slot, refs[1].buffer), (SLOT_PICTURE, 1));
+
+        let two_plane = Job {
+            setup: Setup {
+                planes: 2,
+                ..one_plane.setup
+            },
+            picture_plane1: Some(2),
+            ..one_plane
+        };
+        let n = build(&mut buf, &two_plane).unwrap();
+        let refs: Vec<_> = Work::parse(&buf[..n]).unwrap().refs().collect();
+        assert_eq!(refs.len(), 3);
+        assert_eq!((refs[0].slot, refs[0].buffer), (SLOT_SOURCE, 0));
+        assert_eq!((refs[1].slot, refs[1].buffer), (SLOT_PICTURE, 1));
+        assert_eq!((refs[2].slot, refs[2].buffer), (SLOT_PICTURE + 1, 2));
+
+        let mismatch_missing = Job {
+            setup: Setup {
+                planes: 2,
+                ..one_plane.setup
+            },
+            picture_plane1: None,
+            ..one_plane
+        };
+        assert_eq!(build(&mut buf, &mismatch_missing), Err(DoesNotFit));
+
+        let mismatch_extra = Job {
+            picture_plane1: Some(2),
+            ..one_plane
+        };
+        assert_eq!(build(&mut buf, &mismatch_extra), Err(DoesNotFit));
     }
 }
