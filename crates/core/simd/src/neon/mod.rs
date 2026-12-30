@@ -242,6 +242,26 @@ pub(super) fn fdct_quant_zigzag_band(
     Some(SimdBackend::Neon)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fdct_quant_nv12_chroma_zigzag_band(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &super::jpeg::FdctQuant,
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) -> Option<SimdBackend> {
+    // SAFETY: NEON is always available on AArch64; caller asserted uv/out/masks sizes.
+    unsafe {
+        jpeg::fdct_quant_nv12_chroma_zigzag_neon(
+            uv, uv_stride, blocks, quant, out_cb, masks_cb, out_cr, masks_cr,
+        )
+    };
+    Some(SimdBackend::Neon)
+}
+
 pub(super) fn nonzero_mask_64(coefs: &[i16; 64]) -> u64 {
     // SAFETY: NEON is always available on AArch64.
     unsafe { jpeg::nonzero_mask_64_neon(coefs) }

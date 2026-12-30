@@ -170,8 +170,17 @@ pub struct FdctQuant {
     pub(crate) half: [u32; 64],
     /// 31-bit fixed-point reciprocals for x86 / scalar (`ceil(2^31 / q)`).
     pub(crate) recip31: [u32; 64],
-    /// 30-bit fixed-point reciprocals for AArch64 NEON `sqdmulh` (`ceil(2^30 / q)`).
+    /// 30-bit fixed-point reciprocals for legacy `i32` multiply-high (`ceil(2^30 / q)`).
+    #[allow(dead_code)]
     pub(crate) recip30: [i32; 64],
+    /// Half-divisor `q >> 1` for AArch64 NEON `i16` quantisation (`0` for `q == 1` or `q > 2050`).
+    pub(crate) half16: [i16; 64],
+    /// Shift-normalized fixed-point reciprocals `ceil(2^(15 + s) / q)` for NEON `vqdmulhq_s16`.
+    pub(crate) recip15: [i16; 64],
+    /// Negative right-shift `-s` (`-11..=0`) paired with `recip15` for `vshlq_s16`.
+    pub(crate) neg_shift15: [i16; 64],
+    /// `0xFFFF` where `q == 1` (exact pass-through), else `0`.
+    pub(crate) q1_mask: [u16; 64],
 }
 
 impl FdctQuant {
@@ -181,6 +190,10 @@ impl FdctQuant {
         let mut half = [0u32; 64];
         let mut recip31 = [0u32; 64];
         let mut recip30 = [0i32; 64];
+        let mut half16 = [0i16; 64];
+        let mut recip15 = [0i16; 64];
+        let mut neg_shift15 = [0i16; 64];
+        let mut q1_mask = [0u16; 64];
         for k in 0..64 {
             let q = quant[k];
             // Every 8-bit FDCT output satisfies |F| <= 1025; for q > 2050 the rounded quotient
@@ -189,6 +202,18 @@ impl FdctQuant {
                 half[k] = u32::from(q >> 1);
                 recip31[k] = (((1u64 << 31) + u64::from(q) - 1) / u64::from(q)) as u32;
                 recip30[k] = (((1u64 << 30) + u64::from(q) - 1) / u64::from(q)) as i32;
+                if q == 1 {
+                    q1_mask[k] = u16::MAX;
+                } else {
+                    let qu = u64::from(q);
+                    let mut s = 0u32;
+                    while s < 15 && ((1u64 << (15 + s + 1)) + qu - 1) / qu <= 32767 {
+                        s += 1;
+                    }
+                    half16[k] = (q >> 1) as i16;
+                    recip15[k] = (((1u64 << (15 + s)) + qu - 1) / qu) as i16;
+                    neg_shift15[k] = -(s as i16);
+                }
             }
         }
         Self {
@@ -196,6 +221,10 @@ impl FdctQuant {
             half,
             recip31,
             recip30,
+            half16,
+            recip15,
+            neg_shift15,
+            q1_mask,
         }
     }
 
@@ -303,6 +332,79 @@ pub fn fdct_quant_zigzag_band_with_masks(
         }
         let arr: &[i16; 64] = (&*blk).try_into().expect("64 coefficients");
         *m = nonzero_mask_64(arr);
+    }
+    backend
+}
+
+/// Fused NV12 interleaved chroma (`CbCr` byte pairs) deinterleave + 8x8 FDCT + quantisation +
+/// JPEG zig-zag + non-zero bitmask for `blocks` chroma block pairs in an 8-row UV band
+/// (`uv_stride` bytes per row, block pair `i` at byte offsets `16*i..16*i + 16`).
+///
+/// Eliminates the intermediate deinterleaved `Cb`/`Cr` strip buffers and pass on AArch64 NEON
+/// via `vld2_u8`.
+#[allow(clippy::too_many_arguments)]
+pub fn fdct_quant_nv12_chroma_zigzag_band_with_masks(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) -> SimdBackend {
+    assert!(
+        uv.len() >= 7 * uv_stride + 16 * blocks
+            && out_cb.len() >= 64 * blocks
+            && out_cr.len() >= 64 * blocks
+            && masks_cb.len() >= blocks
+            && masks_cr.len() >= blocks
+    );
+    if blocks == 0 {
+        return SimdBackend::Scalar;
+    }
+    if super::policy() == super::SimdPolicy::Auto {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        if let Some(b) = super::neon::fdct_quant_nv12_chroma_zigzag_band(
+            uv,
+            uv_stride,
+            blocks,
+            quant,
+            out_cb,
+            &mut masks_cb[..blocks],
+            out_cr,
+            &mut masks_cr[..blocks],
+        ) {
+            return b;
+        }
+    }
+    let mut cb_blk = [0u8; 64];
+    let mut cr_blk = [0u8; 64];
+    let mut backend = SimdBackend::Scalar;
+    for i in 0..blocks {
+        for r in 0..8 {
+            let src = &uv[r * uv_stride + 16 * i..][..16];
+            for c in 0..8 {
+                cb_blk[r * 8 + c] = src[2 * c];
+                cr_blk[r * 8 + c] = src[2 * c + 1];
+            }
+        }
+        backend = fdct_quant_zigzag_band_with_masks(
+            &cb_blk,
+            8,
+            1,
+            quant,
+            &mut out_cb[64 * i..64 * i + 64],
+            &mut masks_cb[i..i + 1],
+        );
+        fdct_quant_zigzag_band_with_masks(
+            &cr_blk,
+            8,
+            1,
+            quant,
+            &mut out_cr[64 * i..64 * i + 64],
+            &mut masks_cr[i..i + 1],
+        );
     }
     backend
 }

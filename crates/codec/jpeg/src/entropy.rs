@@ -112,28 +112,6 @@ const ROW_TO_SCAN: [[u64; 256]; 8] = {
     lut
 };
 
-/// Precomputed AC magnitude `(size << 10) | extra` for values `[-1023, 1023]`
-/// indexed directly by two's-complement `(v as u16 & 2047) as usize` (eliminates `+ 1023` add;
-/// slot `1024` = `-1024` unused; fits in 4 KiB L1-resident `u16`).
-const MAG_LUT: [u16; 2048] = {
-    let mut lut = [0u16; 2048];
-    let mut idx = 0u32;
-    while idx < 2048 {
-        let v = if idx < 1024 {
-            idx as i32
-        } else {
-            idx as i32 - 2048
-        };
-        let mask = v >> 31;
-        let abs = ((v ^ mask) - mask) as u32;
-        let size = abs.bit_width();
-        let extra = (v.wrapping_add(mask) as u32) & ((1u32 << size) - 1);
-        lut[idx as usize] = ((size << 10) | extra) as u16;
-        idx += 1;
-    }
-    lut
-};
-
 /// Scratch buffer capacity in [`BitWriter`]. One worst-case 8x8 block (64 coeffs × 27 bits with
 /// 100% 0xFF byte stuffing + EOB) emits at most 440 bytes; flushing once per block when
 /// `pos >= SCRATCH_BLOCK_FLUSH` (3584) guarantees `pos + 16 <= SCRATCH_CAP` for every symbol in the
@@ -528,9 +506,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             if run >= 16 {
                 (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
             }
-            let mag = u32::from(MAG_LUT[(v as u16 & 2047) as usize]);
-            let size = mag >> 10;
-            let extra = mag & 0x3FF;
+            let (size, extra) = magnitude(v);
             emit_shifted!(ac, ((run << 4) | size) as u8, extra);
         }
         if last < 63 {
@@ -545,7 +521,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
 
 /// Fast zig-zag block encoder taking unpacked `(pos, free, acc)` directly in registers.
 /// Uses a single moving output pointer `ptr` inside the AC loop to relieve x86_64 GPR pressure
-/// so `ac.shifted` and `MAG_LUT` stay pinned in registers.
+/// so `ac.shifted` stays pinned in registers; magnitude uses single-cycle `clz` (`bit_width`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn block_zigzag_raw(
@@ -616,7 +592,6 @@ fn block_zigzag_raw(
         return ((ptr as usize) - (buf_base as usize), free, acc);
     }
 
-    let mag_ptr = MAG_LUT.as_ptr();
     let coef_ptr = coefs.as_ptr();
     let mut last = 0u32;
     while scan != 0 {
@@ -637,10 +612,7 @@ fn block_zigzag_raw(
             free = new_free;
             run = new_run;
         }
-        // SAFETY: `(v as u16 & 2047) < 2048`.
-        let mag = u32::from(unsafe { *mag_ptr.add((v as u16 & 2047) as usize) });
-        let size = mag >> 10;
-        let extra = mag & 0x3FF;
+        let (size, extra) = magnitude(i32::from(v));
         emit_shifted!(ac_shifted, ((run << 4) | size) as usize, extra);
     }
     if last < 63 {

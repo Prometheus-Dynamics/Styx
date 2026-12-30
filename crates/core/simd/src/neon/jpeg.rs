@@ -245,18 +245,26 @@ pub(crate) unsafe fn nonzero_mask_64_neon(coefs: &[i16; 64]) -> u64 {
     }
 }
 
-/// Branchless bit-exact reciprocal quantisation of four `i32` DCT coefficients via `sqdmulh`.
-/// `recip30` holds `ceil(2^30 / q)` (fits positive `i32` for all `q >= 1`). Since `n <= 2050`,
-/// `vqdmulhq_s32(2 * n, recip30)` computes `floor((2 * (2 * n) * recip30) / 2^32) = (n * recip30) >> 30`,
-/// which is bit-exact for all `|f| <= 1025` and `q >= 1`.
+/// Branchless bit-exact `i16` reciprocal quantisation of 8 DCT coefficients via
+/// `vqdmulhq_s16` (8 lanes per instruction instead of 4 in `i32`).
+///
+/// Handles `q == 1` directly via `q1_mask`, `q > 2050` via `recip15 == 0`, and all `q in 2..=2050`
+/// bit-exactly with shift-normalized `recip15 = ceil(2^(15 + s) / q)` and `neg_shift15 = -s`.
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn quant4_s32(f: int32x4_t, half: int32x4_t, recip30: int32x4_t) -> int32x4_t {
-    let sign = vshrq_n_s32::<31>(f);
-    let abs = vabsq_s32(f);
-    let n = vaddq_s32(abs, half);
-    let mag = vqdmulhq_s32(vaddq_s32(n, n), recip30);
-    vsubq_s32(veorq_s32(mag, sign), sign)
+unsafe fn quant8_s16(
+    f: int16x8_t,
+    half: int16x8_t,
+    recip15: int16x8_t,
+    neg_shift15: int16x8_t,
+    q1_mask: uint16x8_t,
+) -> int16x8_t {
+    let sign = vshrq_n_s16::<15>(f);
+    let abs = vabsq_s16(f);
+    let n = vaddq_s16(abs, half);
+    let q = vshlq_s16(vqdmulhq_s16(n, recip15), neg_shift15);
+    let mag = vbslq_s16(q1_mask, abs, q);
+    vsubq_s16(veorq_s16(mag, sign), sign)
 }
 
 const ZZ_LO: [[u8; 16]; 8] = {
@@ -333,6 +341,7 @@ const ZZ_HAS_HI: [bool; 8] = {
 unsafe fn zz_chunk_neon<const CHUNK: usize>(
     lo_tbl: uint8x16x4_t,
     hi_tbl: uint8x16x4_t,
+    hi_nz: bool,
 ) -> int16x8_t {
     // SAFETY: `ZZ_LO[CHUNK]` and `ZZ_HI[CHUNK]` are 16-byte static arrays.
     unsafe {
@@ -341,7 +350,7 @@ unsafe fn zz_chunk_neon<const CHUNK: usize>(
             let idx = vld1q_u8(ZZ_LO[CHUNK].as_ptr());
             acc = vqtbl4q_u8(lo_tbl, idx);
         }
-        if ZZ_HAS_HI[CHUNK] {
+        if hi_nz && ZZ_HAS_HI[CHUNK] {
             let idx = vld1q_u8(ZZ_HI[CHUNK].as_ptr());
             let part = vqtbl4q_u8(hi_tbl, idx);
             acc = if ZZ_HAS_LO[CHUNK] {
@@ -351,6 +360,167 @@ unsafe fn zz_chunk_neon<const CHUNK: usize>(
             };
         }
         vreinterpretq_s16_u8(acc)
+    }
+}
+
+/// Completes one 8x8 block from `r` (centered `s - 128` rows): 2D FDCT, `i16` quantisation,
+/// optional zero-skipping zig-zag permutation, store, and optional non-zero bitmask.
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fdct_quant_finish_block<const ZIGZAG_OUT: bool>(
+    mut r: [int16x8_t; 8],
+    quant: &FdctQuant,
+    bias_row: int32x4_t,
+    bias_col: int32x4_t,
+    k_even: int16x4_t,
+    k_odd: int16x4_t,
+    weights: uint8x16_t,
+    dst_base: *mut i16,
+) -> u64 {
+    // SAFETY: caller guarantees `dst_base` has 64 writable `i16` entries and `quant` tables
+    // hold 64 elements each.
+    unsafe {
+        transpose_8x8_s16(&mut r);
+        let row_acc = fdct_1d_widen(r, bias_row, k_even, k_odd);
+        let mut t = [r[0]; 8];
+        for u in 0..8 {
+            t[u] = vshrn_high_n_s32::<11>(vshrn_n_s32::<11>(row_acc[u].0), row_acc[u].1);
+        }
+        transpose_8x8_s16(&mut t);
+        let col_acc = fdct_1d_widen(t, bias_col, k_even, k_odd);
+
+        let half_ptr = quant.half16.as_ptr();
+        let recip_ptr = quant.recip15.as_ptr();
+        let shift_ptr = quant.neg_shift15.as_ptr();
+        let q1_ptr = quant.q1_mask.as_ptr();
+        let mut qrows = [r[0]; 8];
+        for v in 0..8 {
+            // `col_acc` already includes `bias_col = 1 << 16`, so `vshrn_n_s32::<17>` matches
+            // arithmetic `>> 17` and fits exact `i16` (`|F| <= 1025`).
+            let f16 = vshrn_high_n_s32::<17>(vshrn_n_s32::<17>(col_acc[v].0), col_acc[v].1);
+            let qr = quant8_s16(
+                f16,
+                vld1q_s16(half_ptr.add(8 * v)),
+                vld1q_s16(recip_ptr.add(8 * v)),
+                vld1q_s16(shift_ptr.add(8 * v)),
+                vld1q_u16(q1_ptr.add(8 * v)),
+            );
+            qrows[v] = qr;
+            if !ZIGZAG_OUT {
+                vst1q_s16(dst_base.add(8 * v), qr);
+            }
+        }
+        if ZIGZAG_OUT {
+            let hi_or = vorrq_u64(
+                vorrq_u64(
+                    vreinterpretq_u64_s16(qrows[4]),
+                    vreinterpretq_u64_s16(qrows[5]),
+                ),
+                vorrq_u64(
+                    vreinterpretq_u64_s16(qrows[6]),
+                    vreinterpretq_u64_s16(qrows[7]),
+                ),
+            );
+            let hi_nz = (vgetq_lane_u64::<0>(hi_or) | vgetq_lane_u64::<1>(hi_or)) != 0;
+            let lo_tbl = uint8x16x4_t(
+                vreinterpretq_u8_s16(qrows[0]),
+                vreinterpretq_u8_s16(qrows[1]),
+                vreinterpretq_u8_s16(qrows[2]),
+                vreinterpretq_u8_s16(qrows[3]),
+            );
+            let hi_tbl = uint8x16x4_t(
+                vreinterpretq_u8_s16(qrows[4]),
+                vreinterpretq_u8_s16(qrows[5]),
+                vreinterpretq_u8_s16(qrows[6]),
+                vreinterpretq_u8_s16(qrows[7]),
+            );
+            let zz = [
+                zz_chunk_neon::<0>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<1>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<2>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<3>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<4>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<5>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<6>(lo_tbl, hi_tbl, hi_nz),
+                zz_chunk_neon::<7>(lo_tbl, hi_tbl, hi_nz),
+            ];
+            for (c, &row) in zz.iter().enumerate() {
+                vst1q_s16(dst_base.add(8 * c), row);
+            }
+            rows_nonzero_mask(&zz, weights)
+        } else {
+            rows_nonzero_mask(&qrows, weights)
+        }
+    }
+}
+
+/// Fused NV12 interleaved chroma `vld2_u8` + FDCT + `i16` quantisation + zig-zag + non-zero mask.
+///
+/// # Safety
+/// NEON is part of AArch64 baseline; `uv.len() >= 7 * uv_stride + 16 * blocks`,
+/// `out_cb/out_cr.len() >= 64 * blocks`, and `masks_cb/masks_cr.len() >= blocks`.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn fdct_quant_nv12_chroma_zigzag_neon(
+    uv: &[u8],
+    uv_stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out_cb: &mut [i16],
+    masks_cb: &mut [u64],
+    out_cr: &mut [i16],
+    masks_cr: &mut [u64],
+) {
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let k_even_arr: [i16; 4] = [5793, 7568, 3135, 0];
+    let k_odd_arr: [i16; 4] = [8035, 6811, 4551, 1598];
+    // SAFETY: local 4-element `i16` arrays and 16-byte `WEIGHTS`.
+    let (k_even, k_odd, weights) = unsafe {
+        (
+            vld1_s16(k_even_arr.as_ptr()),
+            vld1_s16(k_odd_arr.as_ptr()),
+            vld1q_u8(WEIGHTS.as_ptr()),
+        )
+    };
+    let c128 = vdupq_n_s16(128);
+    let bias_row = vdupq_n_s32(1 << 10);
+    let bias_col = vdupq_n_s32(1 << 16);
+    let uv_ptr = uv.as_ptr();
+    let cb_ptr = out_cb.as_mut_ptr();
+    let cr_ptr = out_cr.as_mut_ptr();
+    for i in 0..blocks {
+        let mut r_cb = [c128; 8];
+        let mut r_cr = [c128; 8];
+        // SAFETY: caller asserted `uv` and output buffer lengths.
+        unsafe {
+            let base = uv_ptr.add(16 * i);
+            for row in 0..8 {
+                let pair = vld2_u8(base.add(row * uv_stride));
+                r_cb[row] = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(pair.0)), c128);
+                r_cr[row] = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(pair.1)), c128);
+            }
+            masks_cb[i] = fdct_quant_finish_block::<true>(
+                r_cb,
+                quant,
+                bias_row,
+                bias_col,
+                k_even,
+                k_odd,
+                weights,
+                cb_ptr.add(64 * i),
+            );
+            masks_cr[i] = fdct_quant_finish_block::<true>(
+                r_cr,
+                quant,
+                bias_row,
+                bias_col,
+                k_even,
+                k_odd,
+                weights,
+                cr_ptr.add(64 * i),
+            );
+        }
     }
 }
 
@@ -396,8 +566,6 @@ unsafe fn fdct_quant_neon_inner<const ZIGZAG_OUT: bool>(
     mut masks: Option<&mut [u64]>,
 ) {
     const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let half_ptr = quant.half.as_ptr().cast::<i32>();
-    let recip_ptr = quant.recip30.as_ptr();
 
     let k_even_arr: [i16; 4] = [5793, 7568, 3135, 0];
     let k_odd_arr: [i16; 4] = [8035, 6811, 4551, 1598];
@@ -426,69 +594,18 @@ unsafe fn fdct_quant_neon_inner<const ZIGZAG_OUT: bool>(
                 let bytes = vld1_u8(base.add(row * stride));
                 *dst = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(bytes)), c128);
             }
-            transpose_8x8_s16(&mut r);
-            let row_acc = fdct_1d_widen(r, bias_row, k_even, k_odd);
-            let mut t = [c128; 8];
-            for u in 0..8 {
-                t[u] = vshrn_high_n_s32::<11>(vshrn_n_s32::<11>(row_acc[u].0), row_acc[u].1);
-            }
-            transpose_8x8_s16(&mut t);
-            let col_acc = fdct_1d_widen(t, bias_col, k_even, k_odd);
-
-            let dst_base = out_ptr.add(64 * i);
-            let mut qrows = [c128; 8];
-            // Load the 512-byte quant tables straight from L1 instead of pinning all 32 Q
-            // registers across both FDCT passes and transposes (which forced stack spills).
-            for v in 0..8 {
-                let flo = vshrq_n_s32::<17>(col_acc[v].0);
-                let fhi = vshrq_n_s32::<17>(col_acc[v].1);
-                let qlo = quant4_s32(
-                    flo,
-                    vld1q_s32(half_ptr.add(8 * v)),
-                    vld1q_s32(recip_ptr.add(8 * v)),
-                );
-                let qhi = quant4_s32(
-                    fhi,
-                    vld1q_s32(half_ptr.add(8 * v + 4)),
-                    vld1q_s32(recip_ptr.add(8 * v + 4)),
-                );
-                let qr = vmovn_high_s32(vmovn_s32(qlo), qhi);
-                qrows[v] = qr;
-                if !ZIGZAG_OUT {
-                    vst1q_s16(dst_base.add(8 * v), qr);
-                }
-            }
-            if ZIGZAG_OUT {
-                let lo_tbl = uint8x16x4_t(
-                    vreinterpretq_u8_s16(qrows[0]),
-                    vreinterpretq_u8_s16(qrows[1]),
-                    vreinterpretq_u8_s16(qrows[2]),
-                    vreinterpretq_u8_s16(qrows[3]),
-                );
-                let hi_tbl = uint8x16x4_t(
-                    vreinterpretq_u8_s16(qrows[4]),
-                    vreinterpretq_u8_s16(qrows[5]),
-                    vreinterpretq_u8_s16(qrows[6]),
-                    vreinterpretq_u8_s16(qrows[7]),
-                );
-                let zz = [
-                    zz_chunk_neon::<0>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<1>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<2>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<3>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<4>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<5>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<6>(lo_tbl, hi_tbl),
-                    zz_chunk_neon::<7>(lo_tbl, hi_tbl),
-                ];
-                for (c, &row) in zz.iter().enumerate() {
-                    vst1q_s16(dst_base.add(8 * c), row);
-                }
-                if let Some(masks) = masks.as_deref_mut() {
-                    masks[i] = rows_nonzero_mask(&zz, weights);
-                }
-            } else if let Some(masks) = masks.as_deref_mut() {
-                masks[i] = rows_nonzero_mask(&qrows, weights);
+            let mask = fdct_quant_finish_block::<ZIGZAG_OUT>(
+                r,
+                quant,
+                bias_row,
+                bias_col,
+                k_even,
+                k_odd,
+                weights,
+                out_ptr.add(64 * i),
+            );
+            if let Some(masks) = masks.as_deref_mut() {
+                masks[i] = mask;
             }
         }
     }
