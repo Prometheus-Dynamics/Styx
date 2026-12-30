@@ -63,15 +63,15 @@ daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git",
 daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b4831f166d92d1f02b2e233a6aa0450055909d8e" }
 daedalus-wgpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b4831f166d92d1f02b2e233a6aa0450055909d8e" }
 daedalus-wgpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b4831f166d92d1f02b2e233a6aa0450055909d8e" }
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc", default-features = false }
-orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
-orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
-orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
-orion-comm-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc", default-features = false }
-orion-config = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
-orion-node-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc", default-features = false }
-orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "be96932b64e01f36744e32397bc37f73e7f572cc" }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809", default-features = false }
+orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
+orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
+orion-comm-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809", default-features = false }
+orion-config = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
+orion-node-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809", default-features = false }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "5b1315951f37a9d99e4702d038f66bf0656c0809" }
 # Tests only: a test's own scratch folder, removed when the test ends (passed or panicked). Never
 # a normal dependency: no product code writes temporary files.
 tempfile = "3"
