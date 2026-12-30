@@ -708,7 +708,7 @@ fn bench_h264_cpu(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Ar
         },
     ];
     enc.encode(&inputs[0], &mut out).expect("h264 encode");
-    let valid = out.len() >= 4 && out[0] == 0 && out[1] == 0 && (out[2] == 1 || (out[2] == 0 && out[3] == 1));
+    let valid = a733_ve::validate_idr_annexb(&out).is_ok();
     for i in 0..args.warmup {
         enc.encode(&inputs[i & 1], &mut out).expect("h264 warmup");
     }
@@ -963,7 +963,13 @@ fn bench_hw_a733_h264(
         if failed || times.is_empty() {
             continue;
         }
-        let valid = last.annexb.len() >= 4 && last.annexb[..4] == [0, 0, 0, 1];
+        let verify = match a733_ve::validate_idr_annexb(&last.annexb) {
+            Ok(au) => {
+                let _ = (au.nal_headers, au.idr.slice_type);
+                "annexb_sps_pps_idr_ok".to_string()
+            }
+            Err(err) => format!("BAD_H264({err})"),
+        };
         let st = summarize(&mut times);
         let extra = format!(
             "dev={},irq=0x{:x},avc=0x{:x},vle_bits={},out_kb={:.1}",
@@ -980,7 +986,7 @@ fn bench_hw_a733_h264(
             times.len(),
             &st,
             &extra,
-            if valid { "annexb_ok" } else { "BAD_H264" },
+            &verify,
         );
     }
 }

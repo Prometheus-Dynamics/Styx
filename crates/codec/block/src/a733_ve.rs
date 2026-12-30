@@ -100,6 +100,103 @@ pub const MASK_AVC_PARAM: u32 = 0x8000_0110;
 pub const MASK_AVC_QP: u32 = 0x00ff_3f3f;
 pub const MASK_AVC_MOTION_EST: u32 = 0x0000_0104;
 
+/// `VE_AVC_PARAM` bit 31: disable emulation-prevention byte insertion (used while emitting the
+/// Annex-B start code `00 00 00 01` via `PUT_BITS`).
+pub const VE_AVC_PARAM_NO_EPB: u32 = 1 << 31;
+/// Default `VE_AVC_MOTION_EST` value matching Cedrus `h264enc.c` and Lemnos `regjob_ve.rs`.
+pub const VE_MOTION_EST_DEFAULT: u32 = 0x0000_0104;
+/// H.264 IDR NAL header byte: `forbidden_zero_bit=0`, `nal_ref_idc=3`, `nal_unit_type=5`.
+pub const IDR_NAL_HEADER: u8 = (3 << 5) | 5;
+
+// Compile-time guard: `idr_slice_header_put_bits` assumes Styx's fixed parameter-set shape.
+const _: () = {
+    assert!(styx_h264::SHAPE.profile_idc == 66);
+    assert!(styx_h264::SHAPE.log2_max_frame_num == 4);
+    assert!(styx_h264::SHAPE.pic_order_cnt_type == 2);
+    assert!(!styx_h264::SHAPE.cabac);
+    assert!(styx_h264::SHAPE.pic_init_qp == 26);
+    assert!(styx_h264::SHAPE.deblocking_filter_control_present);
+    assert!(styx_h264::SHAPE.ids == 0);
+};
+
+/// One `VE_AVC_BASIC_BITS` (`0xb20`) + `VE_AVC_TRIGGER` (`0xb18`, `PUT_BITS`) command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutBits {
+    pub value: u32,
+    pub nbits: u32,
+}
+
+impl PutBits {
+    /// Encodes the `VE_AVC_TRIGGER` (`0xb18`) register word: `(nbits << 8) | 0x1`.
+    #[must_use]
+    pub const fn trigger_word(self) -> u32 {
+        ((self.nbits & 0x1f) << 8) | 0x1
+    }
+}
+
+const fn put_ue(v: u32) -> PutBits {
+    let x = v + 1;
+    let len = 32 - x.leading_zeros();
+    PutBits {
+        value: x,
+        nbits: 2 * len - 1,
+    }
+}
+
+const fn put_se(v: i32) -> PutBits {
+    let k = if v > 0 {
+        2 * v.unsigned_abs() - 1
+    } else {
+        2 * v.unsigned_abs()
+    };
+    put_ue(k)
+}
+
+/// Builds the exact `PUT_BITS` sequence for a Constrained Baseline IDR `slice_header()` matching
+/// [`styx_h264::SHAPE`] (`profile_idc=66`, `log2_max_frame_num=4`, `pic_order_cnt_type=2`,
+/// `cabac=false`, `pic_init_qp=26`, `deblocking_filter_control_present=true`, `ids=0`).
+///
+/// Every entry satisfies `1 <= nbits <= 31`, matching `VE_TRIGGER_PUT_BITS_MASK` (`0x1f01`).
+pub fn idr_slice_header_put_bits(qp: u8, idr_pic_id: u32) -> Result<[PutBits; 9], CodecError> {
+    if qp > 51 {
+        return Err(rejected(format!("QP {qp} exceeds 51")));
+    }
+    if idr_pic_id > 0xfffe {
+        return Err(rejected(format!(
+            "idr_pic_id {idr_pic_id} exceeds 31-bit PUT_BITS ue(v) range"
+        )));
+    }
+    let shape = styx_h264::SHAPE;
+    let fields = [
+        put_ue(0),                                                    // first_mb_in_slice = 0
+        put_ue(7),                                                    // slice_type = I (all I)
+        put_ue(shape.ids),                                            // pic_parameter_set_id = 0
+        PutBits {
+            value: 0,
+            nbits: shape.log2_max_frame_num,
+        },                                                            // frame_num = 0 (u(4))
+        put_ue(idr_pic_id),                                           // idr_pic_id
+        PutBits { value: 0, nbits: 1 },                               // no_output_of_prior_pics_flag
+        PutBits { value: 0, nbits: 1 },                               // long_term_reference_flag
+        put_se(i32::from(qp) - i32::from(shape.pic_init_qp)),         // slice_qp_delta
+        put_ue(1),                                                    // disable_deblocking_filter_idc = 1 (off)
+    ];
+    for f in fields {
+        if f.nbits == 0 || f.nbits > 31 {
+            return Err(rejected(format!(
+                "PUT_BITS field width {} out of range 1..=31",
+                f.nbits
+            )));
+        }
+    }
+    Ok(fields)
+}
+
+/// Exact number of register writes emitted by [`build_h264_work`]:
+/// 7 config writes + start code (1 param + 4 PUT_BITS) + NAL header (1 param + 2 PUT_BITS)
+/// + IDR slice header (9 * 2 PUT_BITS).
+pub const H264_WORK_WRITE_COUNT: usize = 7 + 5 + 3 + 18;
+
 /// Exact ordered address-register slots required by `LEMNOS_REGJOB_PROFILE_A733_VE`.
 pub const VE_SLOTS: [u32; 11] = [
     VE_ISP_INPUT_LUMA,
@@ -378,18 +475,73 @@ pub fn build_h264_work(spec: &VeJobSpec, out: &mut [u8]) -> Result<usize, CodecE
 
     let qp = u32::from(spec.qp);
     let qp_word = (qp | (qp << 8)) & MASK_AVC_QP;
-    let writes: [(u32, u32); 9] = [
-        (VE_ENC_TOP_MODE, VE_MODE_ENC),
-        (VE_ISP_INPUT_SIZE, (mb_w << 16) | mb_h),
-        (VE_ISP_INPUT_STRIDE, mb_stride << 16),
-        (VE_ISP_CTRL, spec.format.ctrl_word()),
-        (VE_AVC_PARAM, spec.avc_param & MASK_AVC_PARAM),
-        (VE_AVC_QP, qp_word),
-        (VE_AVC_MOTION_EST, spec.avc_motion_est & MASK_AVC_MOTION_EST),
-        (VE_AVC_BASIC_BITS, spec.basic_bits),
-        (VE_AVC_VLE_OFFSET, spec.vle_offset_bits),
-    ];
-    let mut write_bytes = [0u8; 9 * 8];
+    let base_param = spec.avc_param & MASK_AVC_PARAM & !VE_AVC_PARAM_NO_EPB;
+    let header_bits = idr_slice_header_put_bits(spec.qp, 0)?;
+
+    let mut writes = [(0u32, 0u32); H264_WORK_WRITE_COUNT];
+    let mut wi = 0usize;
+    let push = |writes: &mut [(u32, u32); H264_WORK_WRITE_COUNT], wi: &mut usize, off: u32, val: u32| {
+        writes[*wi] = (off, val);
+        *wi += 1;
+    };
+    let push_bits = |writes: &mut [(u32, u32); H264_WORK_WRITE_COUNT], wi: &mut usize, pb: PutBits| {
+        push(writes, wi, VE_AVC_BASIC_BITS, pb.value);
+        push(writes, wi, VE_AVC_TRIGGER, pb.trigger_word());
+    };
+
+    push(&mut writes, &mut wi, VE_ENC_TOP_MODE, VE_MODE_ENC);
+    push(&mut writes, &mut wi, VE_ISP_INPUT_SIZE, (mb_w << 16) | mb_h);
+    push(&mut writes, &mut wi, VE_ISP_INPUT_STRIDE, mb_stride << 16);
+    push(&mut writes, &mut wi, VE_ISP_CTRL, spec.format.ctrl_word());
+    push(&mut writes, &mut wi, VE_AVC_QP, qp_word);
+    push(
+        &mut writes,
+        &mut wi,
+        VE_AVC_MOTION_EST,
+        spec.avc_motion_est & MASK_AVC_MOTION_EST,
+    );
+    push(&mut writes, &mut wi, VE_AVC_VLE_OFFSET, spec.vle_offset_bits);
+
+    // Emit Annex-B start code `00 00 00 01` with emulation prevention disabled (bit 31 = 1).
+    push(
+        &mut writes,
+        &mut wi,
+        VE_AVC_PARAM,
+        base_param | VE_AVC_PARAM_NO_EPB,
+    );
+    push_bits(
+        &mut writes,
+        &mut wi,
+        PutBits {
+            value: 0x0000,
+            nbits: 16,
+        },
+    );
+    push_bits(
+        &mut writes,
+        &mut wi,
+        PutBits {
+            value: 0x0001,
+            nbits: 16,
+        },
+    );
+
+    // Re-enable emulation prevention (bit 31 = 0) before NAL header `0x65` and slice_header().
+    push(&mut writes, &mut wi, VE_AVC_PARAM, base_param);
+    push_bits(
+        &mut writes,
+        &mut wi,
+        PutBits {
+            value: u32::from(IDR_NAL_HEADER),
+            nbits: 8,
+        },
+    );
+    for pb in header_bits {
+        push_bits(&mut writes, &mut wi, pb);
+    }
+    debug_assert_eq!(wi, H264_WORK_WRITE_COUNT);
+
+    let mut write_bytes = [0u8; H264_WORK_WRITE_COUNT * 8];
     for (i, &(off, val)) in writes.iter().enumerate() {
         write_bytes[i * 8..i * 8 + 4].copy_from_slice(&off.to_le_bytes());
         write_bytes[i * 8 + 4..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
@@ -407,6 +559,339 @@ pub fn build_h264_work(spec: &VeJobSpec, out: &mut [u8]) -> Result<usize, CodecE
     builder.item(TAG_READ_OFFSETS, &read).ok_or_else(full)?;
 
     Ok(builder.finish())
+}
+
+/// Parsed H.264 SPS fields verified against [`styx_h264::SHAPE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedSps {
+    pub profile_idc: u8,
+    pub sps_id: u32,
+    pub log2_max_frame_num: u32,
+    pub pic_order_cnt_type: u32,
+}
+
+/// Parsed H.264 PPS fields verified against [`styx_h264::SHAPE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedPps {
+    pub pps_id: u32,
+    pub sps_id: u32,
+    pub cabac: bool,
+    pub pic_init_qp: i32,
+    pub deblocking_filter_control_present: bool,
+}
+
+/// Parsed H.264 Constrained Baseline IDR `slice_header()` fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedIdrSliceHeader {
+    pub first_mb_in_slice: u32,
+    pub slice_type: u32,
+    pub pps_id: u32,
+    pub frame_num: u32,
+    pub idr_pic_id: u32,
+    pub no_output_of_prior_pics: bool,
+    pub long_term_reference: bool,
+    pub slice_qp_delta: i32,
+    pub disable_deblocking_filter_idc: u32,
+}
+
+/// Summary of a validated Annex-B IDR access unit (SPS + PPS + IDR).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedIdrAnnexb {
+    pub nal_headers: Vec<u8>,
+    pub sps: ParsedSps,
+    pub pps: ParsedPps,
+    pub idr: ParsedIdrSliceHeader,
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut out = 0u32;
+        for _ in 0..n {
+            let byte_idx = self.bit_pos / 8;
+            let shift = 7 - (self.bit_pos % 8);
+            let b = *self.bytes.get(byte_idx)?;
+            out = (out << 1) | u32::from((b >> shift) & 1);
+            self.bit_pos += 1;
+        }
+        Some(out)
+    }
+
+    fn read_flag(&mut self) -> Option<bool> {
+        self.read_bits(1).map(|v| v != 0)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while !self.read_flag()? {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let tail = self.read_bits(zeros)?;
+        ((1u32 << zeros).checked_sub(1))?.checked_add(tail)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let k = self.read_ue()?;
+        if k == 0 {
+            return Some(0);
+        }
+        let mag = i32::try_from(k.div_ceil(2)).ok()?;
+        Some(if k & 1 == 1 { mag } else { -mag })
+    }
+}
+
+fn unescape_rbsp(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut zeros = 0usize;
+    for &b in payload {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        if zeros >= 2 && b < 3 {
+            return Err(rejected(format!(
+                "unescaped start-code emulation byte 0x{b:02x} inside NAL RBSP"
+            )));
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    Ok(out)
+}
+
+fn split_annexb_nals(data: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push((i, i + 3));
+            i += 3;
+        } else if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            starts.push((i, i + 4));
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(&(first_sc, _)) = starts.first() else {
+        return Err(rejected("no Annex-B start code found"));
+    };
+    if first_sc != 0 {
+        return Err(rejected(format!(
+            "Annex-B stream has {first_sc} leading bytes before first start code"
+        )));
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for (idx, &(_, payload_start)) in starts.iter().enumerate() {
+        let payload_end = starts.get(idx + 1).map_or(data.len(), |&(sc, _)| sc);
+        let nal = &data[payload_start..payload_end];
+        if nal.is_empty() {
+            return Err(rejected("empty Annex-B NAL unit"));
+        }
+        nals.push(nal);
+    }
+    Ok(nals)
+}
+
+fn parse_sps_rbsp(rbsp: &[u8]) -> Result<ParsedSps, CodecError> {
+    let mut br = BitReader::new(rbsp);
+    let profile_idc = br.read_bits(8).ok_or_else(|| rejected("truncated SPS profile_idc"))? as u8;
+    let _constraints = br.read_bits(8).ok_or_else(|| rejected("truncated SPS constraints"))?;
+    let _level_idc = br.read_bits(8).ok_or_else(|| rejected("truncated SPS level_idc"))?;
+    let sps_id = br.read_ue().ok_or_else(|| rejected("truncated SPS id"))?;
+    let log2_max_frame_num = br
+        .read_ue()
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| rejected("truncated SPS log2_max_frame_num_minus4"))?;
+    let pic_order_cnt_type = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated SPS pic_order_cnt_type"))?;
+    Ok(ParsedSps {
+        profile_idc,
+        sps_id,
+        log2_max_frame_num,
+        pic_order_cnt_type,
+    })
+}
+
+fn parse_pps_rbsp(rbsp: &[u8]) -> Result<ParsedPps, CodecError> {
+    let mut br = BitReader::new(rbsp);
+    let pps_id = br.read_ue().ok_or_else(|| rejected("truncated PPS id"))?;
+    let sps_id = br.read_ue().ok_or_else(|| rejected("truncated PPS sps_id"))?;
+    let cabac = br.read_flag().ok_or_else(|| rejected("truncated PPS entropy_coding_mode_flag"))?;
+    let _bottom_poc = br.read_flag().ok_or_else(|| rejected("truncated PPS bottom_field_pic_order"))?;
+    let num_slice_groups_minus1 = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated PPS num_slice_groups_minus1"))?;
+    if num_slice_groups_minus1 != 0 {
+        return Err(rejected("unsupported PPS num_slice_groups_minus1 != 0"));
+    }
+    let _ref_l0 = br.read_ue().ok_or_else(|| rejected("truncated PPS num_ref_idx_l0"))?;
+    let _ref_l1 = br.read_ue().ok_or_else(|| rejected("truncated PPS num_ref_idx_l1"))?;
+    let _weighted_pred = br.read_flag().ok_or_else(|| rejected("truncated PPS weighted_pred_flag"))?;
+    let _weighted_bipred = br.read_bits(2).ok_or_else(|| rejected("truncated PPS weighted_bipred_idc"))?;
+    let pic_init_qp = br
+        .read_se()
+        .and_then(|v| v.checked_add(26))
+        .ok_or_else(|| rejected("truncated PPS pic_init_qp_minus26"))?;
+    let _pic_init_qs = br.read_se().ok_or_else(|| rejected("truncated PPS pic_init_qs_minus26"))?;
+    let _chroma_qp_off = br.read_se().ok_or_else(|| rejected("truncated PPS chroma_qp_index_offset"))?;
+    let deblocking_filter_control_present = br
+        .read_flag()
+        .ok_or_else(|| rejected("truncated PPS deblocking_filter_control_present_flag"))?;
+    Ok(ParsedPps {
+        pps_id,
+        sps_id,
+        cabac,
+        pic_init_qp,
+        deblocking_filter_control_present,
+    })
+}
+
+fn parse_idr_slice_rbsp(rbsp: &[u8]) -> Result<ParsedIdrSliceHeader, CodecError> {
+    let shape = styx_h264::SHAPE;
+    let mut br = BitReader::new(rbsp);
+    let first_mb_in_slice = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated IDR first_mb_in_slice"))?;
+    let slice_type = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated IDR slice_type"))?;
+    if slice_type != 2 && slice_type != 7 {
+        return Err(rejected(format!(
+            "IDR slice_type {slice_type} is not an I slice (expected 2 or 7)"
+        )));
+    }
+    let pps_id = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated IDR pic_parameter_set_id"))?;
+    let frame_num = br
+        .read_bits(shape.log2_max_frame_num)
+        .ok_or_else(|| rejected("truncated IDR frame_num"))?;
+    let idr_pic_id = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated IDR idr_pic_id"))?;
+    let no_output_of_prior_pics = br
+        .read_flag()
+        .ok_or_else(|| rejected("truncated IDR no_output_of_prior_pics_flag"))?;
+    let long_term_reference = br
+        .read_flag()
+        .ok_or_else(|| rejected("truncated IDR long_term_reference_flag"))?;
+    let slice_qp_delta = br
+        .read_se()
+        .ok_or_else(|| rejected("truncated IDR slice_qp_delta"))?;
+    let disable_deblocking_filter_idc = br
+        .read_ue()
+        .ok_or_else(|| rejected("truncated IDR disable_deblocking_filter_idc"))?;
+    Ok(ParsedIdrSliceHeader {
+        first_mb_in_slice,
+        slice_type,
+        pps_id,
+        frame_num,
+        idr_pic_id,
+        no_output_of_prior_pics,
+        long_term_reference,
+        slice_qp_delta,
+        disable_deblocking_filter_idc,
+    })
+}
+
+/// Parses a single Annex-B IDR NAL unit (`00 00 00 01 65 ...` or `00 00 01 65 ...`) against
+/// [`styx_h264::SHAPE`].
+pub fn parse_idr_slice_header(nal_bytes: &[u8]) -> Result<ParsedIdrSliceHeader, CodecError> {
+    let nals = split_annexb_nals(nal_bytes)?;
+    let nal = nals[0];
+    if nal[0] != IDR_NAL_HEADER {
+        return Err(rejected(format!(
+            "expected IDR NAL header 0x{IDR_NAL_HEADER:02x}, got 0x{:02x}",
+            nal[0]
+        )));
+    }
+    let rbsp = unescape_rbsp(&nal[1..])?;
+    parse_idr_slice_rbsp(&rbsp)
+}
+
+/// Validates an Annex-B IDR access unit containing SPS (`0x67`), PPS (`0x68`), and IDR (`0x65`)
+/// NAL units in order, with clean start-code structure and parseable headers matching
+/// [`styx_h264::SHAPE`].
+pub fn validate_idr_annexb(annexb: &[u8]) -> Result<ParsedIdrAnnexb, CodecError> {
+    let nals = split_annexb_nals(annexb)?;
+    let nal_headers: Vec<u8> = nals.iter().map(|n| n[0]).collect();
+
+    let sps_idx = nal_headers
+        .iter()
+        .position(|&h| h == 0x67)
+        .ok_or_else(|| rejected("Annex-B stream missing SPS (0x67)"))?;
+    let pps_idx = nal_headers
+        .iter()
+        .position(|&h| h == 0x68)
+        .ok_or_else(|| rejected("Annex-B stream missing PPS (0x68)"))?;
+    let idr_idx = nal_headers
+        .iter()
+        .position(|&h| h == IDR_NAL_HEADER)
+        .ok_or_else(|| rejected("Annex-B stream missing IDR (0x65)"))?;
+    if !(sps_idx < pps_idx && pps_idx < idr_idx) {
+        return Err(rejected(format!(
+            "Annex-B NAL order invalid (expected SPS < PPS < IDR, got {nal_headers:02x?})"
+        )));
+    }
+
+    let shape = styx_h264::SHAPE;
+    let sps = parse_sps_rbsp(&unescape_rbsp(&nals[sps_idx][1..])?)?;
+    if sps.profile_idc != shape.profile_idc
+        || sps.sps_id != shape.ids
+        || sps.log2_max_frame_num != shape.log2_max_frame_num
+        || sps.pic_order_cnt_type != shape.pic_order_cnt_type
+    {
+        return Err(rejected(format!("SPS does not match ParameterSets::SHAPE: {sps:?}")));
+    }
+
+    let pps = parse_pps_rbsp(&unescape_rbsp(&nals[pps_idx][1..])?)?;
+    if pps.pps_id != shape.ids
+        || pps.sps_id != shape.ids
+        || pps.cabac != shape.cabac
+        || pps.pic_init_qp != i32::from(shape.pic_init_qp)
+        || pps.deblocking_filter_control_present != shape.deblocking_filter_control_present
+    {
+        return Err(rejected(format!("PPS does not match ParameterSets::SHAPE: {pps:?}")));
+    }
+
+    let idr = parse_idr_slice_rbsp(&unescape_rbsp(&nals[idr_idx][1..])?)?;
+    if idr.pps_id != shape.ids {
+        return Err(rejected(format!(
+            "IDR pic_parameter_set_id {} != {}",
+            idr.pps_id, shape.ids
+        )));
+    }
+
+    Ok(ParsedIdrAnnexb {
+        nal_headers,
+        sps,
+        pps,
+        idr,
+    })
 }
 
 /// Decodes the read-back payload produced by `a733-video/src/module.rs` for a [`build_h264_work`]
@@ -546,7 +1031,7 @@ pub fn encode_live_idr(
         format: VeInputFormat::Nv12,
         qp,
         avc_param: 0,
-        avc_motion_est: 0,
+        avc_motion_est: VE_MOTION_EST_DEFAULT,
         basic_bits: 0,
         vle_offset_bits: 0,
         input_luma: VeBuffer {
@@ -725,21 +1210,6 @@ impl A733VeH264Encoder {
             .layouts
             .first()
             .ok_or_else(|| rejected("the output has no plane"))?;
-        let header = self.sets.write(width as usize, height as usize)?;
-        let header_len = header.len();
-        {
-            let mut w = output
-                .write()
-                .ok_or_else(|| rejected("the output is not writable"))?;
-            let plane = w
-                .plane(0)
-                .ok_or_else(|| rejected("the output has no plane"))?;
-            plane
-                .data
-                .get_mut(..header_len)
-                .ok_or_else(|| rejected("the output is smaller than SPS/PPS"))?
-                .copy_from_slice(header);
-        }
 
         let input_buf =
             u32::try_from(input.buffer_index()).map_err(|_| rejected("input buffer index"))?;
@@ -752,6 +1222,8 @@ impl A733VeH264Encoder {
         let chroma_offset = u32::try_from(chroma.offset).map_err(|_| rejected("chroma offset"))?;
         let chroma_len = u32::try_from(chroma.len).map_err(|_| rejected("chroma length"))?;
 
+        // Always encode with `vle_offset_bits = 0` so `VE_AVC_VLE_LENGTH` counts only the
+        // hardware-written IDR NAL and DMA cannot clobber prepended SPS/PPS bytes.
         let spec = VeJobSpec {
             width,
             height,
@@ -759,9 +1231,9 @@ impl A733VeH264Encoder {
             format: VeInputFormat::Nv12,
             qp: self.qp,
             avc_param: 0,
-            avc_motion_est: 0,
+            avc_motion_est: VE_MOTION_EST_DEFAULT,
             basic_bits: 0,
-            vle_offset_bits: (header_len * 8) as u32,
+            vle_offset_bits: 0,
             input_luma: VeBuffer {
                 buffer: input_buf,
                 offset: luma_offset,
@@ -799,12 +1271,30 @@ impl A733VeH264Encoder {
                 "{BLOCK}: zero-length bitstream (irq=0x{irq:x}, avc=0x{st:x})"
             )));
         }
-        let total = header_len + slice_bytes;
+        let header = self.sets.write(width as usize, height as usize)?;
+        let header_len = header.len();
+        let total = header_len
+            .checked_add(slice_bytes)
+            .ok_or_else(|| CodecError::Failed(format!("{BLOCK}: output size overflow")))?;
         if total > room.len {
             return Err(CodecError::Failed(format!(
                 "{BLOCK}: output ({total} bytes) exceeds room ({} bytes)",
                 room.len
             )));
+        }
+        {
+            let mut w = output
+                .write()
+                .ok_or_else(|| rejected("the output is not writable"))?;
+            let plane = w
+                .plane(0)
+                .ok_or_else(|| rejected("the output has no plane"))?;
+            let data = plane
+                .data
+                .get_mut(..total)
+                .ok_or_else(|| rejected("the output is smaller than SPS/PPS + slice"))?;
+            data.copy_within(0..slice_bytes, header_len);
+            data[..header_len].copy_from_slice(header);
         }
         self.last_status = Some((irq, st, vle_bits));
         self.last_fallback = None;
@@ -961,7 +1451,7 @@ mod tests {
         let items: Vec<_> = parsed.items().collect();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].0, TAG_WRITES);
-        assert_eq!(items[0].1.len(), 9 * 8);
+        assert_eq!(items[0].1.len(), H264_WORK_WRITE_COUNT * 8);
         assert_eq!(items[1].0, TAG_START);
         assert_eq!(u32::from_le_bytes(items[1].1[0..4].try_into().unwrap()), VE_TRIGGER_ENCODE);
         assert_eq!(u32::from_le_bytes(items[1].1[4..8].try_into().unwrap()), 500);
@@ -975,6 +1465,43 @@ mod tests {
             u32::from_le_bytes(items[2].1[4..8].try_into().unwrap()),
             VE_AVC_VLE_LENGTH
         );
+
+        // Verify every register write satisfies Lemnos `kernel/rs/regjob_ve.rs` plain masks.
+        let allowed_mask = |reg: u32| -> Option<u32> {
+            match reg {
+                VE_ENC_TOP_MODE => Some(VE_MODE_ENC),
+                VE_ISP_INPUT_SIZE => Some((VE_MB_MASK << 16) | VE_MB_MASK),
+                VE_ISP_INPUT_STRIDE => Some(VE_MB_MASK << 16),
+                VE_ISP_CTRL => Some(0x7 << VE_FMT_SHIFT),
+                VE_AVC_PARAM => Some(0x8000_0110),
+                VE_AVC_QP => Some(0x00ff_3f3f),
+                VE_AVC_MOTION_EST => Some(0x0000_0104),
+                VE_AVC_TRIGGER => Some(0x1f01),
+                VE_AVC_BASIC_BITS => Some(0xffff_ffff),
+                VE_AVC_VLE_OFFSET => Some(0xffff_ffff),
+                _ => None,
+            }
+        };
+        let mut saw_motion_est = None;
+        let mut saw_vle_offset = None;
+        for chunk in items[0].1.chunks_exact(8) {
+            let reg = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let val = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let mask = allowed_mask(reg).unwrap_or_else(|| panic!("unexpected reg 0x{reg:x}"));
+            assert_eq!(
+                val & !mask,
+                0,
+                "reg 0x{reg:x} value 0x{val:08x} exceeds mask 0x{mask:08x}"
+            );
+            if reg == VE_AVC_MOTION_EST {
+                saw_motion_est = Some(val);
+            }
+            if reg == VE_AVC_VLE_OFFSET {
+                saw_vle_offset = Some(val);
+            }
+        }
+        assert_eq!(saw_motion_est, Some(VE_MOTION_EST_DEFAULT));
+        assert_eq!(saw_vle_offset, Some(0));
 
         // Verify 3-word read-back parser: (irq_status, avc_status, vle_length_bits).
         let mut rb = [0u8; 12];
@@ -995,6 +1522,166 @@ mod tests {
         };
         assert!(build_h264_work(&bad, &mut buf).is_err());
 
+        // Verify every `PUT_BITS` stream across representative QPs emits an exact Annex-B IDR
+        // start code (bit 31 = 1), NAL header `0x65` (bit 31 = 0), and slice_header() matching
+        // `styx_h264::SHAPE` AND the software encoder's exact IDR prefix bits.
+        fn replay_put_bits(writes: &[(u32, u32)]) -> (Vec<u8>, usize, Vec<(bool, u32, u32)>) {
+            let mut param = 0u32;
+            let mut basic = 0u32;
+            let mut out = Vec::new();
+            let mut acc = 0u8;
+            let mut fill = 0u32;
+            let mut zeros = 0usize;
+            let mut emitted_bits = 0usize;
+            let mut events = Vec::new();
+            let mut push_byte = |b: u8, no_epb: bool| {
+                if !no_epb && zeros >= 2 && b <= 3 {
+                    out.push(3);
+                    zeros = 0;
+                }
+                out.push(b);
+                zeros = if b == 0 { zeros + 1 } else { 0 };
+            };
+            for &(reg, val) in writes {
+                match reg {
+                    VE_AVC_PARAM => param = val,
+                    VE_AVC_BASIC_BITS => basic = val,
+                    VE_AVC_TRIGGER => {
+                        let nbits = (val >> 8) & 0x1f;
+                        let no_epb = (param & VE_AVC_PARAM_NO_EPB) != 0;
+                        events.push((no_epb, basic, nbits));
+                        for i in (0..nbits).rev() {
+                            let bit = ((basic >> i) & 1) as u8;
+                            acc = (acc << 1) | bit;
+                            fill += 1;
+                            emitted_bits += 1;
+                            if fill == 8 {
+                                push_byte(acc, no_epb);
+                                acc = 0;
+                                fill = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if fill != 0 {
+                acc <<= 8 - fill;
+                push_byte(acc, (param & VE_AVC_PARAM_NO_EPB) != 0);
+            }
+            (out, emitted_bits, events)
+        }
+
+        for qp in [0u8, 26, 28, 51] {
+            let s = VeJobSpec { qp, ..spec };
+            let used = build_h264_work(&s, &mut buf).expect("build work for qp");
+            let parsed = Work::parse(&buf[..used]).expect("parse");
+            let (_, wbytes) = parsed.items().next().expect("writes");
+            let writes: Vec<(u32, u32)> = wbytes
+                .chunks_exact(8)
+                .map(|c| {
+                    (
+                        u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            let (idr_bytes, emitted_bits, events) = replay_put_bits(&writes);
+            // First 2 PUT_BITS calls emit 00 00 00 01 with NO_EPB = true.
+            assert_eq!(&idr_bytes[..5], &[0, 0, 0, 1, IDR_NAL_HEADER]);
+            assert!(events[0].0 && events[1].0, "start code must set bit 31 = 1");
+            assert!(!events[2].0, "NAL header 0x65 must clear bit 31 = 0");
+            assert_eq!((events[2].1, events[2].2), (u32::from(IDR_NAL_HEADER), 8));
+
+            let idr_hdr = parse_idr_slice_header(&idr_bytes).expect("parse IDR slice header");
+            assert_eq!(idr_hdr.first_mb_in_slice, 0);
+            assert_eq!(idr_hdr.slice_type, 7);
+            assert_eq!(idr_hdr.pps_id, 0);
+            assert_eq!(idr_hdr.frame_num, 0);
+            assert_eq!(idr_hdr.idr_pic_id, 0);
+            assert!(!idr_hdr.no_output_of_prior_pics);
+            assert!(!idr_hdr.long_term_reference);
+            assert_eq!(idr_hdr.slice_qp_delta, i32::from(qp) - 26);
+            assert_eq!(idr_hdr.disable_deblocking_filter_idc, 1);
+
+            // Compare bit-for-bit against `styx_h264::StyxH264`'s real IDR output prefix.
+            let mut sets = ParameterSets::new();
+            let sps_pps = sets.write(64, 48).expect("sps/pps");
+            let mut full = Vec::with_capacity(sps_pps.len() + idr_bytes.len());
+            full.extend_from_slice(sps_pps);
+            full.extend_from_slice(&idr_bytes);
+            let validated = validate_idr_annexb(&full).expect("validate full annexb");
+            assert_eq!(validated.nal_headers, vec![0x67, 0x68, 0x65]);
+            assert_eq!(validated.idr, idr_hdr);
+
+            // Cross-check the generated SPS/PPS/IDR bytes with `crate::h264`'s full ITU-T parser.
+            let nals: Vec<_> = crate::h264::nal_units(&full).collect();
+            assert_eq!(nals.len(), 3);
+            let sps_rbsp = unescape_rbsp(nals[0].raw).expect("sps rbsp");
+            let pps_rbsp = unescape_rbsp(nals[1].raw).expect("pps rbsp");
+            let idr_rbsp = unescape_rbsp(nals[2].raw).expect("idr rbsp");
+            let full_sps = crate::h264::parse_sps(&sps_rbsp).expect("h264::parse_sps");
+            let full_pps = crate::h264::parse_pps(&pps_rbsp, |_| Some(full_sps.chroma_format_idc))
+                .expect("h264::parse_pps");
+            let full_hdr = crate::h264::parse_slice_header(
+                &idr_rbsp,
+                nals[2].unit_type,
+                nals[2].nal_ref_idc,
+                &full_sps,
+                &full_pps,
+            )
+            .expect("h264::parse_slice_header");
+            assert!(full_hdr.is_idr());
+            assert_eq!(full_hdr.kind, crate::h264::SliceKind::I);
+            assert_eq!(full_hdr.frame_num, 0);
+            assert_eq!(full_hdr.idr_pic_id, 0);
+            assert_eq!(full_hdr.pps_id, 0);
+            assert_eq!(full_hdr.qp_delta, i32::from(qp) - 26);
+            assert_eq!(full_hdr.disable_deblocking_filter_idc, 1);
+            assert_eq!(full_hdr.data_bit_offset, emitted_bits - 32);
+
+            let mut sw = StyxH264::new(qp, 30);
+            let y = vec![128u8; 64 * 48];
+            let uv = vec![128u8; 64 * 24];
+            let mut sw_out = Vec::new();
+            sw.encode(
+                &StyxH264Input::Nv12 {
+                    y: &y,
+                    uv: &uv,
+                    width: 64,
+                    height: 48,
+                    y_stride: 64,
+                    uv_stride: 64,
+                },
+                &mut sw_out,
+            )
+            .expect("sw encode");
+            let sw_idr_at = sw_out
+                .windows(5)
+                .position(|w| w == [0, 0, 0, 1, IDR_NAL_HEADER])
+                .expect("sw IDR");
+            let sw_idr = &sw_out[sw_idr_at..];
+            let full_bytes = emitted_bits / 8;
+            assert_eq!(
+                &idr_bytes[..full_bytes],
+                &sw_idr[..full_bytes],
+                "qp={qp} whole bytes mismatch vs styx-h264"
+            );
+            let rem = emitted_bits % 8;
+            if rem != 0 {
+                let mask = 0xffu8 << (8 - rem);
+                assert_eq!(
+                    idr_bytes[full_bytes] & mask,
+                    sw_idr[full_bytes] & mask,
+                    "qp={qp} trailing {rem} bits mismatch vs styx-h264"
+                );
+            }
+        }
+
+        // Verify `validate_idr_annexb` rejects missing SPS/PPS/IDR or malformed framing.
+        assert!(validate_idr_annexb(&[0, 0, 0, 1, 0x65, 0x88]).is_err());
+        assert!(validate_idr_annexb(&[1, 2, 3, 4]).is_err());
+
         // Remaining board verification items explicitly documented.
         assert!(!MISSING.is_empty());
     }
@@ -1003,6 +1690,8 @@ mod tests {
         fail: bool,
         vle_bits: u32,
         seen_read_offsets: Option<(u32, u32)>,
+        seen_vle_offset: Option<u32>,
+        seen_motion_est: Option<u32>,
     }
 
     impl Session for MockVeSession {
@@ -1016,12 +1705,26 @@ mod tests {
             }
             let parsed = Work::parse(work).expect("valid work");
             for (tag, bytes) in parsed.items() {
+                if tag == TAG_WRITES {
+                    for c in bytes.chunks_exact(8) {
+                        let reg = u32::from_le_bytes(c[0..4].try_into().unwrap());
+                        let val = u32::from_le_bytes(c[4..8].try_into().unwrap());
+                        if reg == VE_AVC_VLE_OFFSET {
+                            self.seen_vle_offset = Some(val);
+                        }
+                        if reg == VE_AVC_MOTION_EST {
+                            self.seen_motion_est = Some(val);
+                        }
+                    }
+                }
                 if tag == TAG_READ_OFFSETS && bytes.len() == 8 {
                     let a = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
                     let b = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
                     self.seen_read_offsets = Some((a, b));
                 }
             }
+            assert_eq!(self.seen_vle_offset, Some(0), "must use vle_offset_bits = 0");
+            assert_eq!(self.seen_motion_est, Some(VE_MOTION_EST_DEFAULT));
             assert_eq!(self.seen_read_offsets, Some((VE_AVC_STATUS, VE_AVC_VLE_LENGTH)));
             read_back[0..4].copy_from_slice(&1u32.to_le_bytes());
             read_back[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -1060,6 +1763,13 @@ mod tests {
             .acquire_at(1, FrameEntry::new(2, 0, fmt, out_layouts))
             .expect("out lease");
 
+        // Pre-seed VLE buffer offset 0 with a valid 15-byte IDR NAL (simulating HW DMA output).
+        let fake_idr: [u8; 15] = [
+            0, 0, 0, 1, IDR_NAL_HEADER, 0x88, 0x84, 0x21, 0xa0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        ];
+        out_lease.write().expect("write").plane(0).expect("p0").data[..fake_idr.len()]
+            .copy_from_slice(&fake_idr);
+
         // 1. Hardware success path.
         let mut enc = A733VeH264Encoder::new(
             || {
@@ -1067,6 +1777,8 @@ mod tests {
                     fail: false,
                     vle_bits: 120,
                     seen_read_offsets: None,
+                    seen_vle_offset: None,
+                    seen_motion_est: None,
                 }))
             },
             Some((2, scratch.total_bytes)),
@@ -1080,11 +1792,15 @@ mod tests {
         assert_eq!(enc.last_status(), Some((1, 1, 120)));
         assert!(enc.last_fallback().is_none());
         let out_bytes = out_lease.read().expect("read").plane(0).expect("p0").data.to_vec();
-        assert_eq!(&out_bytes[..5], &[0, 0, 0, 1, 0x67]); // SPS
-        assert!(out_bytes.windows(5).any(|w| w == [0, 0, 0, 1, 0x68])); // PPS
         let mut sets = ParameterSets::new();
         let hdr_len = sets.write(w as usize, h as usize).unwrap().len();
-        assert_eq!(out_lease.entry().layouts[0].len, hdr_len + 15);
+        assert_eq!(out_lease.entry().layouts[0].len, hdr_len + fake_idr.len());
+        assert_eq!(&out_bytes[..5], &[0, 0, 0, 1, 0x67]); // SPS
+        assert!(out_bytes.windows(5).any(|w| w == [0, 0, 0, 1, 0x68])); // PPS
+        assert_eq!(&out_bytes[hdr_len..hdr_len + fake_idr.len()], &fake_idr);
+        let parsed_au =
+            validate_idr_annexb(&out_bytes[..hdr_len + fake_idr.len()]).expect("valid IDR AU");
+        assert_eq!(parsed_au.nal_headers, vec![0x67, 0x68, 0x65]);
 
         // 2. Hardware failure path transparently falls back to styx-h264.
         let packed = packed_layouts(FourCc::NV12, w, h, None, None).expect("packed");
@@ -1102,6 +1818,8 @@ mod tests {
                     fail: true,
                     vle_bits: 0,
                     seen_read_offsets: None,
+                    seen_vle_offset: None,
+                    seen_motion_est: None,
                 }))
             },
             Some((2, scratch.total_bytes)),
@@ -1116,7 +1834,9 @@ mod tests {
         assert_eq!(enc_fb.counts(), (0, 1));
         assert!(enc_fb.last_fallback().is_some());
         let fb_bytes = out_lease.read().expect("read").plane(0).expect("p0").data.to_vec();
-        assert_eq!(&fb_bytes[..5], &[0, 0, 0, 1, 0x67]);
+        let fb_len = out_lease.entry().layouts[0].len;
+        let parsed_fb = validate_idr_annexb(&fb_bytes[..fb_len]).expect("valid fallback IDR AU");
+        assert_eq!(parsed_fb.nal_headers, vec![0x67, 0x68, 0x65]);
         assert!(fb_bytes.len() > hdr_len);
 
         // 3. Hardware failure with fallback_sw = false returns the exact error.
@@ -1126,6 +1846,8 @@ mod tests {
                     fail: true,
                     vle_bits: 0,
                     seen_read_offsets: None,
+                    seen_vle_offset: None,
+                    seen_motion_est: None,
                 }))
             },
             Some((2, scratch.total_bytes)),
