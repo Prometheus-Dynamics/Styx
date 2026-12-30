@@ -1237,15 +1237,23 @@ fn bench_hw_pisp(args: &Args) {
         slice_at: None,
     };
 
+    let is_pisp_busy_msg = |msg: &str| -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("busy")
+            || lower.contains("in use")
+            || lower.contains("held")
+            || lower.contains("status(-16)")
+    };
+    let is_pisp_busy = |err: &styx_pisp::PispError| -> bool {
+        matches!(err, styx_pisp::PispError::Busy(_)) || is_pisp_busy_msg(&err.to_string())
+    };
+
     let mut live: LiveIsp<()> =
         match LiveIsp::open(&client, device, &geometry, Duration::from_secs(2)) {
             Ok(l) => l,
             Err(err) => {
                 let msg = err.to_string();
-                let status = if msg.to_ascii_lowercase().contains("busy")
-                    || msg.to_ascii_lowercase().contains("in use")
-                    || msg.to_ascii_lowercase().contains("held")
-                {
+                let status = if is_pisp_busy(&err) {
                     "busy"
                 } else {
                     "error"
@@ -1285,8 +1293,13 @@ fn bench_hw_pisp(args: &Args) {
         let id = (i + 1) as u64;
         let t0 = Instant::now();
         if let Err(err) = live.post(id, &settings, exposure, &raw) {
+            let status = if is_pisp_busy(&err) {
+                "busy"
+            } else {
+                "error"
+            };
             println!(
-                "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"post: {err}\"",
+                "HWCODEC_BENCH name=isp_hw_pisp status={status} extra=dev={},driver={},iter={i} reason=\"post: {err}\"",
                 device.name, device.driver
             );
             return;
@@ -1305,8 +1318,13 @@ fn bench_hw_pisp(args: &Args) {
                 }
             }
             Ok(Some(PispEnded::Refused { reason, .. })) => {
+                let status = if is_pisp_busy_msg(&reason) {
+                    "busy"
+                } else {
+                    "error"
+                };
                 println!(
-                    "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"refused: {reason}\"",
+                    "HWCODEC_BENCH name=isp_hw_pisp status={status} extra=dev={},driver={},iter={i} reason=\"refused: {reason}\"",
                     device.name, device.driver
                 );
                 return;
@@ -1319,8 +1337,13 @@ fn bench_hw_pisp(args: &Args) {
                 return;
             }
             Err(err) => {
+                let status = if is_pisp_busy(&err) {
+                    "busy"
+                } else {
+                    "error"
+                };
                 println!(
-                    "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"wait_any: {err}\"",
+                    "HWCODEC_BENCH name=isp_hw_pisp status={status} extra=dev={},driver={},iter={i} reason=\"wait_any: {err}\"",
                     device.name, device.driver
                 );
                 return;
@@ -1374,39 +1397,62 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
             .iter()
             .find(|d| d.index == info.index && d.name == info.name)
     {
-        match LiveSession::open(&client, entry, Duration::from_secs(2)) {
-            Ok(session) => {
-                let pool = session.pool().clone();
-                let mut once = Some(session);
-                let mut decoder = HevcDecoder::new(move || {
-                    once.take()
-                        .map(|s| Box::new(s) as Box<dyn Session>)
-                        .ok_or_else(|| CodecError::Unavailable("session already taken".into()))
-                });
-                let au_opt = block_hevc::nal_units(HEVC_IDR320)
-                    .find(|n| n.unit_type == 19)
-                    .map(|n| {
-                        let mut au = vec![0u8, 0, 1];
-                        au.extend_from_slice(n.raw);
-                        au
+        let au_opt = block_hevc::nal_units(HEVC_IDR320)
+            .find(|n| n.unit_type == 19)
+            .map(|n| {
+                let mut au = vec![0u8, 0, 1];
+                au.extend_from_slice(n.raw);
+                au
+            });
+        let Some(au) = au_opt else {
+            println!(
+                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"no IDR NAL in HEVC_IDR320\"",
+                info.name
+            );
+            return;
+        };
+        let (w, h) = (320u32, 240u32);
+        let is_bcm_hevc = info.driver.to_ascii_lowercase().contains("rpi-hevc")
+            || info.name.to_ascii_lowercase().contains("hevc-dec");
+        let nc12_w = (w as usize).next_multiple_of(128);
+        let nc12_h = (h as usize).next_multiple_of(16);
+        let nc12_len = nc12_w * nc12_h * 3 / 2;
+        let nc12_layouts = Layouts::new(&[PlaneLayout::new(0, nc12_w, nc12_len)]).expect("nc12");
+        let nv12_layouts = packed_layouts(FourCc::NV12, w, h, None, None).expect("out");
+        let pic_candidates: &[(FourCc, Layouts)] = if is_bcm_hevc {
+            &[
+                (styx_block::decoder::NC12, nc12_layouts),
+                (FourCc::NV12, nv12_layouts),
+            ]
+        } else {
+            &[(FourCc::NV12, nv12_layouts)]
+        };
+        let bitstream =
+            MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).expect("res"));
+        let in_layouts = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
+
+        for (cand_idx, &(pic_cc, out_layouts)) in pic_candidates.iter().enumerate() {
+            match LiveSession::open(&client, entry, Duration::from_secs(2)) {
+                Ok(session) => {
+                    let pool = session.pool().clone();
+                    let mut once = Some(session);
+                    let mut decoder = HevcDecoder::new(move || {
+                        once.take()
+                            .map(|s| Box::new(s) as Box<dyn Session>)
+                            .ok_or_else(|| CodecError::Unavailable("session already taken".into()))
                     });
-                if let Err(err) = decoder.set_parameter_sets(HEVC_IDR320) {
-                    println!(
-                        "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"ps: {err}\"",
-                        info.name
-                    );
-                } else if let Some(au) = au_opt {
-                    let (w, h) = (320u32, 240u32);
-                    let bitstream =
-                        MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).expect("res"));
+                    if let Err(err) = decoder.set_parameter_sets(HEVC_IDR320) {
+                        println!(
+                            "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"ps: {err}\"",
+                            info.name
+                        );
+                        break;
+                    }
                     let picture =
-                        MediaFormat::with_defaults(FourCc::NV12, Resolution::new(w, h).expect("res"));
-                    let in_layouts =
-                        Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
-                    let out_layouts =
-                        packed_layouts(FourCc::NV12, w, h, None, None).expect("out");
+                        MediaFormat::with_defaults(pic_cc, Resolution::new(w, h).expect("res"));
                     let mut times = Vec::with_capacity(args.iters);
                     let mut ok = true;
+                    let mut fallback = false;
                     let mut nonzero = false;
                     let total = args.warmup + args.iters;
                     for i in 0..total {
@@ -1417,7 +1463,7 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                             pool.acquire(FrameEntry::new(frame_id, stamp, picture, out_layouts)),
                         ) else {
                             println!(
-                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"pool exhausted\"",
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},pixfmt={pic_cc} reason=\"pool exhausted\"",
                                 info.name
                             );
                             ok = false;
@@ -1428,8 +1474,13 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                         }
                         let t0 = Instant::now();
                         if let Err(err) = decoder.decode(&inp, &mut out) {
+                            if i == 0 && cand_idx + 1 < pic_candidates.len() {
+                                ok = false;
+                                fallback = true;
+                                break;
+                            }
                             println!(
-                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},driver={} reason=\"{err}\"",
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},driver={},pixfmt={pic_cc} reason=\"{err}\"",
                                 info.name, info.driver
                             );
                             ok = false;
@@ -1445,6 +1496,9 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                             nonzero = true;
                         }
                     }
+                    if fallback {
+                        continue;
+                    }
                     if ok && !times.is_empty() {
                         let st = summarize(&mut times);
                         print_row(
@@ -1453,17 +1507,23 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                             "320x240",
                             times.len(),
                             &st,
-                            &format!("dev={},driver={}", info.name, info.driver),
-                            if nonzero { "nv12_nonzero" } else { "ZERO_OUT" },
+                            &format!("dev={},driver={},pixfmt={pic_cc}", info.name, info.driver),
+                            if nonzero {
+                                "nv12_nonzero"
+                            } else {
+                                "ZERO_OUT"
+                            },
                         );
                     }
+                    break;
                 }
-            }
-            Err(err) => {
-                println!(
-                    "HWCODEC_BENCH name=hevc_hw_dec status=busy extra=dev={},driver={} reason=\"{err}\"",
-                    info.name, info.driver
-                );
+                Err(err) => {
+                    println!(
+                        "HWCODEC_BENCH name=hevc_hw_dec status=busy extra=dev={},driver={} reason=\"{err}\"",
+                        info.name, info.driver
+                    );
+                    break;
+                }
             }
         }
     } else {
@@ -1496,51 +1556,45 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
         y_b[..y_a.len() - shift].copy_from_slice(&y_a[shift..]);
         y_b[y_a.len() - shift..].copy_from_slice(&y_a[..shift]);
 
-        let mut enc = StyxH264::new(28, 30);
+        const GOP_LEN: usize = 15;
+        let mut enc = StyxH264::new(28, GOP_LEN as u32);
         let mut idr_bytes = Vec::new();
-        let mut p_bytes = Vec::new();
-        let _ = enc.encode(
-            &StyxH264Input::Nv12 {
-                y: &y_a,
-                uv: &uv_a,
-                width: w,
-                height: h,
-                y_stride: w,
-                uv_stride: w,
-            },
-            &mut idr_bytes,
-        );
-        let _ = enc.encode(
-            &StyxH264Input::Nv12 {
-                y: &y_b,
-                uv: &uv_a,
-                width: w,
-                height: h,
-                y_stride: w,
-                uv_stride: w,
-            },
-            &mut p_bytes,
-        );
-        let mut idr_au = Vec::new();
-        for nal in block_h264::nal_units(&idr_bytes) {
-            if nal.unit_type == 5 {
-                idr_au.extend_from_slice(&[0, 0, 1]);
-                idr_au.extend_from_slice(nal.raw);
-                break;
+        let mut gop: Vec<Vec<u8>> = Vec::with_capacity(GOP_LEN);
+        for g in 0..GOP_LEN {
+            let y_src = if g % 2 == 0 { &y_a } else { &y_b };
+            let mut frame_bytes = Vec::new();
+            let _ = enc.encode(
+                &StyxH264Input::Nv12 {
+                    y: y_src,
+                    uv: &uv_a,
+                    width: w,
+                    height: h,
+                    y_stride: w,
+                    uv_stride: w,
+                },
+                &mut frame_bytes,
+            );
+            if g == 0 {
+                idr_bytes = frame_bytes.clone();
+            }
+            let mut au = Vec::new();
+            for nal in block_h264::nal_units(&frame_bytes) {
+                if nal.unit_type == 5 || nal.unit_type == 1 {
+                    au.extend_from_slice(&[0, 0, 1]);
+                    au.extend_from_slice(nal.raw);
+                    break;
+                }
+            }
+            if !au.is_empty() {
+                gop.push(au);
             }
         }
-        let mut p_au = Vec::new();
-        for nal in block_h264::nal_units(&p_bytes) {
-            if nal.unit_type == 1 {
-                p_au.extend_from_slice(&[0, 0, 1]);
-                p_au.extend_from_slice(nal.raw);
-                break;
-            }
-        }
-        if idr_au.is_empty() || p_au.is_empty() {
+        if idr_bytes.is_empty() || gop.len() < GOP_LEN {
             println!(
-                "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"StyxH264 produced empty IDR/P\"",
-                info.name
+                "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"StyxH264 produced incomplete GOP ({}/{})\"",
+                info.name,
+                gop.len(),
+                GOP_LEN
             );
             return;
         }
@@ -1553,6 +1607,7 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                         .map(|s| Box::new(s) as Box<dyn Session>)
                         .ok_or_else(|| CodecError::Unavailable("session already taken".into()))
                 });
+                decoder.set_decode_mode(block_h264::DecodeMode::FrameBased);
                 if let Err(err) = decoder.set_parameter_sets(&idr_bytes) {
                     println!(
                         "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"ps: {err}\"",
@@ -1573,9 +1628,10 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                 let mut times = Vec::with_capacity(args.iters);
                 let mut ok = true;
                 let mut nonzero = false;
+                let mut prev_ref: Option<styx_frame::FrameLease<usize>> = None;
                 let total = args.warmup + args.iters;
                 for i in 0..total {
-                    let au = if i % 15 == 0 { &idr_au } else { &p_au };
+                    let au = &gop[i % gop.len()];
                     let in_layouts =
                         Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
                     let frame_id = (i + 1) as u64;
@@ -1612,7 +1668,11 @@ fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo])
                     {
                         nonzero = true;
                     }
+                    // Keep the decoded picture alive across the next iteration so capture buffers
+                    // ping-pong across 2 buffers without clobbering the active reference timestamp.
+                    prev_ref = Some(out);
                 }
+                drop(prev_ref);
                 if ok && !times.is_empty() {
                     let st = summarize(&mut times);
                     print_row(
@@ -1658,15 +1718,34 @@ fn fill_nv12_lease(lease: &mut styx_frame::FrameLease<()>, y: &[u8], uv: &[u8], 
 }
 
 fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
-    let (sw, sh, dw, dh) = (1280u32, 800u32, 640u32, 480u32);
-    let in_layouts = packed_layouts(FourCc::NV12, sw, sh, None, None).expect("in layouts");
-    let out_layouts = packed_layouts(FourCc::NV12, dw, dh, None, None).expect("out layouts");
-    let in_fmt = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(sw, sh).expect("res"));
-    let out_fmt = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(dw, dh).expect("res"));
+    const FULL_RGBA_BYTES: usize = 1280 * 800 * 4;
+    const VGA_RGBA_BYTES: usize = 640 * 480 * 4;
 
-    // 1. image.scaler/1 (1280x800 -> 640x480 NV12): host staging vs zero-copy DMA-BUF.
+    // 1. image.scaler/1 (NV12): automatically drop to 640x480 -> 320x240 when stream buffers
+    //    are smaller than 1280x800x4 (e.g. RV1106 RGA2 with 1,310,720-byte DMA-BUFs).
     match LemnosScaler::open(&args.lemnos_socket, "styx-fleet-bench-scaler", FourCc::NV12) {
         Ok(mut scaler) => {
+            let (sw, sh, dw, dh) = if scaler.buffer_len() < FULL_RGBA_BYTES {
+                (640u32, 480u32, 320u32, 240u32)
+            } else {
+                (1280u32, 800u32, 640u32, 480u32)
+            };
+            let res_label = format!("{sw}x{sh}->{dw}x{dh}");
+            let (synth_y, synth_uv);
+            let (in_y, in_uv) = if (sw, sh) == (1280, 800) {
+                (y1280, uv1280)
+            } else {
+                let pair = synth_nv12(sw as usize, sh as usize);
+                synth_y = pair.0;
+                synth_uv = pair.1;
+                (synth_y.as_slice(), synth_uv.as_slice())
+            };
+            let in_layouts = packed_layouts(FourCc::NV12, sw, sh, None, None).expect("in layouts");
+            let out_layouts = packed_layouts(FourCc::NV12, dw, dh, None, None).expect("out layouts");
+            let in_fmt =
+                MediaFormat::with_defaults(FourCc::NV12, Resolution::new(sw, sh).expect("res"));
+            let out_fmt =
+                MediaFormat::with_defaults(FourCc::NV12, Resolution::new(dw, dh).expect("res"));
             let dev = format!("dev={},driver={}", scaler.device_name(), scaler.device_driver());
             let span = in_layouts.span().expect("in span");
             let host_pool: FramePool<()> =
@@ -1674,7 +1753,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
             let mut h_in = host_pool
                 .acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layouts))
                 .expect("h_in");
-            fill_nv12_lease(&mut h_in, y1280, uv1280, sw as usize, sh as usize);
+            fill_nv12_lease(&mut h_in, in_y, in_uv, sw as usize, sh as usize);
             let mut h_out = host_pool
                 .acquire_at(1, FrameEntry::new(2, 0, out_fmt, out_layouts))
                 .expect("h_out");
@@ -1715,7 +1794,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
                     print_row(
                         "scale_lemnos_nv12_staged",
                         "hw_scaler_staged",
-                        "1280x800->640x480",
+                        &res_label,
                         times.len(),
                         &st,
                         &extra,
@@ -1733,7 +1812,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
                             zc_pool.acquire_at(1, FrameEntry::new(11, 0, out_fmt, out_layouts)),
                         ) {
                             (Ok(mut z_in), Ok(mut z_out)) => {
-                                fill_nv12_lease(&mut z_in, y1280, uv1280, sw as usize, sh as usize);
+                                fill_nv12_lease(&mut z_in, in_y, in_uv, sw as usize, sh as usize);
                                 let before = scaler.stats();
                                 let mut ok = true;
                                 for _ in 0..args.warmup {
@@ -1771,7 +1850,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
                                         print_row(
                                             "scale_lemnos_nv12_zc",
                                             "hw_scaler_dmabuf",
-                                            "1280x800->640x480",
+                                            &res_label,
                                             times.len(),
                                             &st,
                                             &extra,
@@ -1787,7 +1866,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
                                 }
                             }
                             _ => println!(
-                                "HWCODEC_BENCH name=scale_lemnos_zc status=skip extra={dev} reason=\"stream buffers too small for 1280x800\""
+                                "HWCODEC_BENCH name=scale_lemnos_zc status=skip extra={dev} reason=\"stream buffers too small for {sw}x{sh}\""
                             ),
                         }
                     }
@@ -1806,7 +1885,8 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
         }
     }
 
-    // 2. image.convert/1 (1280x800): probe common format pairs (RGA2/RGA3/GSDMA).
+    // 2. image.convert/1: probe common format pairs (RGA2/RGA3/GSDMA), scaling resolution down
+    //    when stream buffers are smaller than 1280x800x4.
     let pairs = [
         (FourCc::NV12, FourCc::XR24),
         (FourCc::NV12, FourCc::XB24),
@@ -1830,22 +1910,40 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
         );
         return;
     };
+    let buf_len = conv.buffer_len();
+    let (cw, ch) = if buf_len >= FULL_RGBA_BYTES {
+        (1280u32, 800u32)
+    } else if buf_len >= VGA_RGBA_BYTES {
+        (640u32, 480u32)
+    } else {
+        (320u32, 240u32)
+    };
+    let conv_res_label = format!("{cw}x{ch}");
+    let (c_synth_y, c_synth_uv);
+    let (c_in_y, c_in_uv) = if (cw, ch) == (1280, 800) {
+        (y1280, uv1280)
+    } else {
+        let pair = synth_nv12(cw as usize, ch as usize);
+        c_synth_y = pair.0;
+        c_synth_uv = pair.1;
+        (c_synth_y.as_slice(), c_synth_uv.as_slice())
+    };
     let dev = format!(
         "dev={},driver={},pair={src_cc}->{dst_cc}",
         conv.device_name(),
         conv.device_driver()
     );
     let (Ok(c_in_layouts), Ok(c_out_layouts)) = (
-        packed_layouts(src_cc, sw, sh, None, None),
-        packed_layouts(dst_cc, sw, sh, None, None),
+        packed_layouts(src_cc, cw, ch, None, None),
+        packed_layouts(dst_cc, cw, ch, None, None),
     ) else {
         println!(
             "HWCODEC_BENCH name=convert_lemnos status=skip extra={dev} reason=\"unsupported layout\""
         );
         return;
     };
-    let c_in_fmt = MediaFormat::with_defaults(src_cc, Resolution::new(sw, sh).expect("res"));
-    let c_out_fmt = MediaFormat::with_defaults(dst_cc, Resolution::new(sw, sh).expect("res"));
+    let c_in_fmt = MediaFormat::with_defaults(src_cc, Resolution::new(cw, ch).expect("res"));
+    let c_out_fmt = MediaFormat::with_defaults(dst_cc, Resolution::new(cw, ch).expect("res"));
     let span = c_in_layouts
         .span()
         .unwrap_or(0)
@@ -1854,7 +1952,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
     let mut h_in = host_pool
         .acquire_at(0, FrameEntry::new(1, 0, c_in_fmt, c_in_layouts))
         .expect("h_in");
-    fill_nv12_lease(&mut h_in, y1280, uv1280, sw as usize, sh as usize);
+    fill_nv12_lease(&mut h_in, c_in_y, c_in_uv, cw as usize, ch as usize);
     let mut h_out = host_pool
         .acquire_at(1, FrameEntry::new(2, 0, c_out_fmt, c_out_layouts))
         .expect("h_out");
@@ -1890,7 +1988,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
             print_row(
                 "convert_lemnos_staged",
                 "hw_convert_staged",
-                "1280x800",
+                &conv_res_label,
                 times.len(),
                 &st,
                 &format!(
@@ -1911,7 +2009,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
             zc_pool.acquire_at(1, FrameEntry::new(21, 0, c_out_fmt, c_out_layouts)),
         )
     {
-        fill_nv12_lease(&mut z_in, y1280, uv1280, sw as usize, sh as usize);
+        fill_nv12_lease(&mut z_in, c_in_y, c_in_uv, cw as usize, ch as usize);
         let before = conv.stats();
         let mut ok = true;
         for _ in 0..args.warmup {
@@ -1942,7 +2040,7 @@ fn bench_lemnos_scaler_and_convert(args: &Args, y1280: &[u8], uv1280: &[u8]) {
                 print_row(
                     "convert_lemnos_zc",
                     "hw_convert_dmabuf",
-                    "1280x800",
+                    &conv_res_label,
                     times.len(),
                     &st,
                     &format!(

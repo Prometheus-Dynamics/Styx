@@ -557,6 +557,11 @@ impl Lemnos {
         self.state.buffer_count
     }
 
+    /// Bytes in each buffer exposed by the scaler's job stream.
+    pub fn buffer_len(&self) -> usize {
+        self.state.stream.buffer_len()
+    }
+
     /// Borrowed handle (DMA-BUF or memfd) of stream buffer `buffer`, when present.
     pub fn buffer_handle(&self, buffer: u32) -> Option<BorrowedFd<'_>> {
         self.state.stream.buffer_handle(buffer)
@@ -813,6 +818,11 @@ impl LemnosConvert {
     /// Number of buffers exposed by the converter's job stream.
     pub fn buffer_count(&self) -> u32 {
         self.state.buffer_count
+    }
+
+    /// Bytes in each buffer exposed by the converter's job stream.
+    pub fn buffer_len(&self) -> usize {
+        self.state.stream.buffer_len()
     }
 
     /// Borrowed handle (DMA-BUF or memfd) of stream buffer `buffer`, when present.
