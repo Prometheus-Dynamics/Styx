@@ -183,7 +183,7 @@ pub(super) fn luma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &mu
 }
 
 /// Chroma prediction of the 8x8 block at (`x`, `y`) moved by `mv` (eighth chroma pels, the
-/// luma vector as it is): bilinear (8.4.2.2.2).
+/// luma vector as it is): bilinear (8.4.2.2.2). Uses AArch64 NEON on interior blocks.
 pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &mut [u8; 64]) {
     let (fx, fy) = (mv[0] & 7, mv[1] & 7);
     let (sx, sy) = (
@@ -200,48 +200,70 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
             }
             return;
         }
-        if fy == 0 {
-            let w0 = (8 - fx) as u16;
-            let w1 = fx as u16;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is AArch64 baseline; bounds checked above (`ux + 8 + pad <= w`,
+            // `uy + 8 + pad <= h`).
+            unsafe {
+                chroma_mc_neon(
+                    rf.data.as_ptr().add(uy * w + ux),
+                    w,
+                    fx as u8,
+                    fy as u8,
+                    out.as_mut_ptr(),
+                );
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if fy == 0 {
+                let w0 = (8 - fx) as u16;
+                let w1 = fx as u16;
+                for r in 0..8 {
+                    let row0 = &rf.data[(uy + r) * w + ux..][..9];
+                    let dst = &mut out[r * 8..][..8];
+                    for c in 0..8 {
+                        dst[c] =
+                            ((w0 * u16::from(row0[c]) + w1 * u16::from(row0[c + 1]) + 4) >> 3)
+                                as u8;
+                    }
+                }
+                return;
+            }
+            if fx == 0 {
+                let w0 = (8 - fy) as u16;
+                let w1 = fy as u16;
+                for r in 0..8 {
+                    let row0 = &rf.data[(uy + r) * w + ux..][..8];
+                    let row1 = &rf.data[(uy + r + 1) * w + ux..][..8];
+                    let dst = &mut out[r * 8..][..8];
+                    for c in 0..8 {
+                        dst[c] =
+                            ((w0 * u16::from(row0[c]) + w1 * u16::from(row1[c]) + 4) >> 3)
+                                as u8;
+                    }
+                }
+                return;
+            }
+            let w00 = ((8 - fx) * (8 - fy)) as u16;
+            let w10 = (fx * (8 - fy)) as u16;
+            let w01 = ((8 - fx) * fy) as u16;
+            let w11 = (fx * fy) as u16;
             for r in 0..8 {
                 let row0 = &rf.data[(uy + r) * w + ux..][..9];
+                let row1 = &rf.data[(uy + r + 1) * w + ux..][..9];
                 let dst = &mut out[r * 8..][..8];
                 for c in 0..8 {
-                    dst[c] = ((w0 * u16::from(row0[c]) + w1 * u16::from(row0[c + 1]) + 4) >> 3) as u8;
+                    let a = u16::from(row0[c]);
+                    let b = u16::from(row0[c + 1]);
+                    let cc = u16::from(row1[c]);
+                    let d = u16::from(row1[c + 1]);
+                    dst[c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8;
                 }
             }
             return;
         }
-        if fx == 0 {
-            let w0 = (8 - fy) as u16;
-            let w1 = fy as u16;
-            for r in 0..8 {
-                let row0 = &rf.data[(uy + r) * w + ux..][..8];
-                let row1 = &rf.data[(uy + r + 1) * w + ux..][..8];
-                let dst = &mut out[r * 8..][..8];
-                for c in 0..8 {
-                    dst[c] = ((w0 * u16::from(row0[c]) + w1 * u16::from(row1[c]) + 4) >> 3) as u8;
-                }
-            }
-            return;
-        }
-        let w00 = ((8 - fx) * (8 - fy)) as u16;
-        let w10 = (fx * (8 - fy)) as u16;
-        let w01 = ((8 - fx) * fy) as u16;
-        let w11 = (fx * fy) as u16;
-        for r in 0..8 {
-            let row0 = &rf.data[(uy + r) * w + ux..][..9];
-            let row1 = &rf.data[(uy + r + 1) * w + ux..][..9];
-            let dst = &mut out[r * 8..][..8];
-            for c in 0..8 {
-                let a = u16::from(row0[c]);
-                let b = u16::from(row0[c + 1]);
-                let cc = u16::from(row1[c]);
-                let d = u16::from(row1[c + 1]);
-                dst[c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8;
-            }
-        }
-        return;
     }
     let w00 = (8 - fx) * (8 - fy);
     let w10 = fx * (8 - fy);
@@ -259,6 +281,54 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
                 let d = i32::from(rf.clamped(px + 1, py + 1));
                 ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8
             };
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn chroma_mc_neon(src: *const u8, stride: usize, fx: u8, fy: u8, out: *mut u8) {
+    use core::arch::aarch64::*;
+    // SAFETY: caller guarantees `src` holds 8+pad rows of 8+pad readable bytes and `out` 64 bytes.
+    unsafe {
+        if fy == 0 {
+            let w0 = vdup_n_u8(8 - fx);
+            let w1 = vdup_n_u8(fx);
+            for r in 0..8 {
+                let p = src.add(r * stride);
+                let a = vld1_u8(p);
+                let b = vld1_u8(p.add(1));
+                let sum = vmlal_u8(vmull_u8(a, w0), b, w1);
+                vst1_u8(out.add(r * 8), vrshrn_n_u16::<3>(sum));
+            }
+        } else if fx == 0 {
+            let w0 = vdup_n_u8(8 - fy);
+            let w1 = vdup_n_u8(fy);
+            let mut a = vld1_u8(src);
+            for r in 0..8 {
+                let b = vld1_u8(src.add((r + 1) * stride));
+                let sum = vmlal_u8(vmull_u8(a, w0), b, w1);
+                vst1_u8(out.add(r * 8), vrshrn_n_u16::<3>(sum));
+                a = b;
+            }
+        } else {
+            let w00 = vdup_n_u8((8 - fx) * (8 - fy));
+            let w10 = vdup_n_u8(fx * (8 - fy));
+            let w01 = vdup_n_u8((8 - fx) * fy);
+            let w11 = vdup_n_u8(fx * fy);
+            let mut a = vld1_u8(src);
+            let mut b = vld1_u8(src.add(1));
+            for r in 0..8 {
+                let p1 = src.add((r + 1) * stride);
+                let c = vld1_u8(p1);
+                let d = vld1_u8(p1.add(1));
+                let s0 = vmlal_u8(vmull_u8(a, w00), b, w10);
+                let s1 = vmlal_u8(s0, c, w01);
+                let s2 = vmlal_u8(s1, d, w11);
+                vst1_u8(out.add(r * 8), vrshrn_n_u16::<6>(s2));
+                a = c;
+                b = d;
+            }
         }
     }
 }

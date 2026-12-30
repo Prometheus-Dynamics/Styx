@@ -66,10 +66,16 @@ pub(super) fn pps(b: &mut Bits) {
     b.trailing();
 }
 
-/// A slice header: the whole picture, `idr` (with `idr_pic_id`) or P, at `qp`, the
-/// deblocking filter off.
-pub(super) fn slice_header(b: &mut Bits, idr: Option<u32>, frame_num: u32, qp: u8) {
-    b.ue(0); // first_mb_in_slice
+/// A slice header: starting at macroblock `first_mb` (`0` for single-slice), `idr` (with
+/// `idr_pic_id`) or P, at `qp`, the deblocking filter off.
+pub(super) fn slice_header_at(
+    b: &mut Bits,
+    first_mb: u32,
+    idr: Option<u32>,
+    frame_num: u32,
+    qp: u8,
+) {
+    b.ue(first_mb); // first_mb_in_slice
     b.ue(if idr.is_some() { 7 } else { 5 }); // slice_type: all I / all P
     b.ue(0); // pic_parameter_set_id
     b.put(frame_num, LOG2_MAX_FRAME_NUM);
@@ -89,4 +95,10 @@ pub(super) fn slice_header(b: &mut Bits, idr: Option<u32>, frame_num: u32, qp: u
     }
     b.se(i32::from(qp) - 26); // slice_qp_delta
     b.ue(1); // disable_deblocking_filter_idc
+}
+
+/// A slice header: the whole picture, `idr` (with `idr_pic_id`) or P, at `qp`, the
+/// deblocking filter off.
+pub(super) fn slice_header(b: &mut Bits, idr: Option<u32>, frame_num: u32, qp: u8) {
+    slice_header_at(b, 0, idr, frame_num, qp);
 }

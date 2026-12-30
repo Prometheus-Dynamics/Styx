@@ -369,3 +369,48 @@ fn subpel_motion_is_smaller_and_decodes() {
     }
     assert!(sizes[1] < sizes[0], "{sizes:?}");
 }
+
+#[test]
+fn multi_slice_mt_decodes_to_reconstruction_and_matches_halfpel() {
+    let (w, h) = (320usize, 240usize);
+    let mut enc = StyxH264::new(26, 3).with_threads(4);
+    let (mut stream, mut recon, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    for f in 0..5 {
+        let (y, u, v) = scene(w, h, f * 5);
+        let input = StyxH264Input::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+            width: w,
+            height: h,
+            y_stride: w,
+            c_stride: w / 2,
+        };
+        let is_idr = enc.encode(&input, &mut out).unwrap();
+        assert_eq!(is_idr, f % 3 == 0);
+        stream.extend_from_slice(&out);
+        let r = &enc.reference;
+        recon.extend(plane_rows(&r.y, (w, h)));
+        recon.extend(plane_rows(&r.u, (w / 2, h / 2)));
+        recon.extend(plane_rows(&r.v, (w / 2, h / 2)));
+        if f == 0 {
+            // Verify HalfPel::build_mt matches HalfPel::build bit-for-bit on a real reference.
+            let mut hp1 = subpel::HalfPel::default();
+            let mut hp4 = subpel::HalfPel::default();
+            hp1.build(&r.y);
+            hp4.build_mt(&r.y, 4);
+            let mut p1 = [0u8; 256];
+            let mut p4 = [0u8; 256];
+            for (my, mx) in [(0usize, 0usize), (16, 32), (80, 128), (h - 32, w - 32)] {
+                for mv in [[0, 0], [1, 2], [2, 2], [-3, 5], [7, -6]] {
+                    hp1.predict(&r.y, (mx, my), mv, &mut p1);
+                    hp4.predict(&r.y, (mx, my), mv, &mut p4);
+                    assert_eq!(p1, p4, "half-pel mismatch at ({mx},{my}) mv={mv:?}");
+                }
+            }
+        }
+    }
+    if let Some(decoded) = ffmpeg_decode(&stream) {
+        assert_eq!(decoded, recon, "multi-slice MT decode mismatch");
+    }
+}

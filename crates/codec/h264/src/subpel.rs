@@ -38,6 +38,173 @@ pub(super) struct HalfPel {
 }
 
 impl HalfPel {
+    /// Makes the planes from `rf` (allocating only when its size changes). Uses row-parallel
+    /// bands via `std::thread::scope` when `threads > 1` and the picture is tall enough.
+    pub(super) fn build_mt(&mut self, rf: &Plane, threads: usize) {
+        if threads <= 1 || rf.h < threads * 4 {
+            self.build(rf);
+            return;
+        }
+        const B1_RING: usize = 8;
+        let (w, h) = (rf.w, rf.h);
+        let stride = w + 2 * PAD;
+        let rows = h + 2 * PAD;
+        self.size = (w, h);
+        self.stride = stride;
+        for p in [&mut self.g, &mut self.b, &mut self.h, &mut self.j] {
+            p.resize(stride * rows, 0);
+        }
+        let clamp_row = |y: isize| y.clamp(0, h as isize - 1) as usize;
+        let chunk_s = h.div_ceil(threads);
+
+        // Pass 1: horizontally padded full-pel plane `g` in parallel row bands.
+        {
+            let g_inner = &mut self.g[PAD * stride..(PAD + h) * stride];
+            let rf_data = &rf.data;
+            std::thread::scope(|scope| {
+                for (t, dst_band) in g_inner.chunks_mut(chunk_s * stride).enumerate() {
+                    let s0 = t * chunk_s;
+                    let s_len = dst_band.len() / stride;
+                    scope.spawn(move || {
+                        for i in 0..s_len {
+                            let src = &rf_data[(s0 + i) * w..][..w];
+                            let dst = &mut dst_band[i * stride..][..stride];
+                            dst[..PAD].fill(src[0]);
+                            dst[PAD..PAD + w].copy_from_slice(src);
+                            dst[PAD + w..].fill(src[w - 1]);
+                        }
+                    });
+                }
+            });
+        }
+        let top_start = PAD * stride;
+        let bot_start = (PAD + h - 1) * stride;
+        for y in 0..PAD {
+            self.g.copy_within(top_start..top_start + stride, y * stride);
+            self.g
+                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
+        }
+
+        // Pass 2: compute `b`, `h`, `j` in parallel row bands with a tiny thread-local `b1` ring.
+        {
+            let g_plane = &self.g;
+            let b_inner = &mut self.b[PAD * stride..(PAD + h) * stride];
+            let h_plane = &mut self.h[..rows * stride];
+            let j_plane = &mut self.j[..rows * stride];
+
+            let b_bands: Vec<&mut [u8]> = b_inner.chunks_mut(chunk_s * stride).collect();
+            let n_bands = b_bands.len();
+            let mut h_bands: Vec<&mut [u8]> = Vec::with_capacity(n_bands);
+            let mut j_bands: Vec<&mut [u8]> = Vec::with_capacity(n_bands);
+            let mut h_rest: &mut [u8] = h_plane;
+            let mut j_rest: &mut [u8] = j_plane;
+            let mut y_starts = Vec::with_capacity(n_bands);
+            for t in 0..n_bands {
+                let s0 = t * chunk_s;
+                let s1 = (s0 + chunk_s).min(h);
+                let y0 = if t == 0 { 0 } else { s0 + PAD };
+                let y1 = if t + 1 == n_bands { rows } else { s1 + PAD };
+                let bytes = (y1 - y0) * stride;
+                let (hb, hr) = h_rest.split_at_mut(bytes);
+                let (jb, jr) = j_rest.split_at_mut(bytes);
+                h_rest = hr;
+                j_rest = jr;
+                h_bands.push(hb);
+                j_bands.push(jb);
+                y_starts.push((s0, s1, y0, y1));
+            }
+
+            std::thread::scope(|scope| {
+                for (((b_band, h_band), j_band), (s0, s1, y0, y1)) in b_bands
+                    .into_iter()
+                    .zip(h_bands)
+                    .zip(j_bands)
+                    .zip(y_starts)
+                {
+                    scope.spawn(move || {
+                        let mut b1 = vec![0i16; stride * B1_RING];
+                        let mut dummy_b = vec![0u8; stride];
+                        let need_lo = clamp_row(y0 as isize - PAD as isize - 2).min(s0);
+                        let need_hi = clamp_row(y1 as isize - 1 - PAD as isize + 3).max(s1 - 1);
+                        let mut next_y = y0;
+                        for src_y in need_lo..=need_hi {
+                            let g = &g_plane[(src_y + PAD) * stride..][..stride];
+                            let s_left = g[0];
+                            let s_right = g[stride - 1];
+                            let ring_slot = src_y & (B1_RING - 1);
+                            let b1_row = &mut b1[ring_slot * stride..][..stride];
+                            let b_row = if src_y >= s0 && src_y < s1 {
+                                &mut b_band[(src_y - s0) * stride..][..stride]
+                            } else {
+                                &mut dummy_b[..]
+                            };
+                            b1_row[..2].fill(i16::from(s_left) * 32);
+                            b_row[..2].fill(s_left);
+                            b1_row[stride - 3..].fill(i16::from(s_right) * 32);
+                            b_row[stride - 3..].fill(s_right);
+                            h264::hpel_h(g, &mut b1_row[2..stride - 3], &mut b_row[2..stride - 3]);
+                            while next_y < y1
+                                && (next_y as isize - PAD as isize + 3) <= src_y as isize
+                            {
+                                let yc = next_y as isize - PAD as isize;
+                                let h_dst = &mut h_band[(next_y - y0) * stride..][..stride];
+                                let j_dst = &mut j_band[(next_y - y0) * stride..][..stride];
+                                if yc + 3 <= 0 {
+                                    h_dst.copy_from_slice(&g_plane[top_start..top_start + stride]);
+                                    // `b` top row equals `src_y == 0` (always in band 0).
+                                    j_dst.copy_from_slice(&b_band[..stride]);
+                                } else if yc - 2 >= h as isize - 1 {
+                                    h_dst.copy_from_slice(&g_plane[bot_start..bot_start + stride]);
+                                    // `b` bottom row equals `src_y == h - 1` (always in last band).
+                                    j_dst.copy_from_slice(&b_band[(s1 - 1 - s0) * stride..][..stride]);
+                                } else {
+                                    let taps: [usize; 6] =
+                                        core::array::from_fn(|k| clamp_row(yc - 2 + k as isize));
+                                    h264::hpel_v(
+                                        taps.map(|t| &g_plane[(t + PAD) * stride..][..stride]),
+                                        h_dst,
+                                    );
+                                    h264::hpel_j(
+                                        taps.map(|t| &b1[(t & (B1_RING - 1)) * stride..][..stride]),
+                                        j_dst,
+                                    );
+                                }
+                                next_y += 1;
+                            }
+                        }
+                        // Drain remaining rows (bottom-clamped rows).
+                        while next_y < y1 {
+                            let yc = next_y as isize - PAD as isize;
+                            let h_dst = &mut h_band[(next_y - y0) * stride..][..stride];
+                            let j_dst = &mut j_band[(next_y - y0) * stride..][..stride];
+                            if yc - 2 >= h as isize - 1 {
+                                h_dst.copy_from_slice(&g_plane[bot_start..bot_start + stride]);
+                                j_dst.copy_from_slice(&b_band[(s1 - 1 - s0) * stride..][..stride]);
+                            } else {
+                                let taps: [usize; 6] =
+                                    core::array::from_fn(|k| clamp_row(yc - 2 + k as isize));
+                                h264::hpel_v(
+                                    taps.map(|t| &g_plane[(t + PAD) * stride..][..stride]),
+                                    h_dst,
+                                );
+                                h264::hpel_j(
+                                    taps.map(|t| &b1[(t & (B1_RING - 1)) * stride..][..stride]),
+                                    j_dst,
+                                );
+                            }
+                            next_y += 1;
+                        }
+                    });
+                }
+            });
+        }
+        for y in 0..PAD {
+            self.b.copy_within(top_start..top_start + stride, y * stride);
+            self.b
+                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
+        }
+    }
+
     /// Makes the planes from `rf` (allocating only when its size changes).
     ///
     /// Uses an 8-row ring buffer for `b1` so horizontal sums stay L1/L2-resident instead of
@@ -225,18 +392,14 @@ impl HalfPel {
             let sad16 = sad.sad16_limit;
             let sad_avg16 = sad.sad_avg16_limit;
 
-            // Step 2: every neighbour of a whole-pel MV is a pure half-pel plane (`single`).
+            // Step 2: 4-point diamond half-pel search around the whole-pel MV (4 pure half-pel SADs).
             let centre = best.0;
             let base = ((sy + pad) as usize) * stride + (sx + pad) as usize;
-            let half_cands: [([i32; 2], *const u8, usize); 8] = [
-                ([-2, -2], jp, base - stride - 1),
+            let half_cands: [([i32; 2], *const u8, usize); 4] = [
                 ([0, -2], hp, base - stride),
-                ([2, -2], jp, base - stride),
                 ([-2, 0], bp, base - 1),
                 ([2, 0], bp, base),
-                ([-2, 2], jp, base - 1),
                 ([0, 2], hp, base),
-                ([2, 2], jp, base),
             ];
             for (d, ptr, off) in half_cands {
                 let mv = [centre[0] + d[0], centre[1] + d[1]];
@@ -251,18 +414,9 @@ impl HalfPel {
                     best = (mv, cost);
                 }
             }
-            // Step 1: quarter-pel around the refined half-pel centre (guaranteed in bounds).
+            // Step 1: 4-point diamond quarter-pel search around the half-pel centre (4 SADs).
             let centre = best.0;
-            for d in [
-                [-1, -1],
-                [0, -1],
-                [1, -1],
-                [-1, 0],
-                [1, 0],
-                [-1, 1],
-                [0, 1],
-                [1, 1],
-            ] {
+            for d in [[0, -1], [-1, 0], [1, 0], [0, 1]] {
                 let mv = [centre[0] + d[0], centre[1] + d[1]];
                 let mv_cost = lambda * crate::stream::mv_bits(mv[0] - mvp[0], mv[1] - mvp[1]);
                 if mv_cost >= best.1 {
@@ -303,16 +457,7 @@ impl HalfPel {
 
         for step in [2, 1] {
             let centre = best.0;
-            for d in [
-                [-1, -1],
-                [0, -1],
-                [1, -1],
-                [-1, 0],
-                [1, 0],
-                [-1, 1],
-                [0, 1],
-                [1, 1],
-            ] {
+            for d in [[0, -1], [-1, 0], [1, 0], [0, 1]] {
                 let mv = [centre[0] + step * d[0], centre[1] + step * d[1]];
                 let mv_cost = lambda * crate::stream::mv_bits(mv[0] - mvp[0], mv[1] - mvp[1]);
                 if mv_cost >= best.1 {
