@@ -254,19 +254,18 @@ pub(crate) fn nonzero_mask_64(coefs: &[i16; 64]) -> Option<u64> {
     let mask: u64;
     // SAFETY: V extension verified by `available()`; `coefs` holds 64 `i16` values (128 bytes).
     unsafe {
+        let vl: usize = 32;
         asm!(
             ".option push",
             ".option arch, +v",
-            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vsetvli zero, {vl}, e16, m4, ta, ma",
             "vle16.v v8, ({p})",
             "vmsne.vi v0, v8, 0",
-            "vsetivli zero, 4, e8, mf4, ta, ma",
-            "vmv.s.x v16, zero",
             // On RV64, 32 mask bits fit in the low 4 bytes of v0.
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.x.s {lo}, v0",
             "addi {p}, {p}, 64",
-            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vsetvli zero, {vl}, e16, m4, ta, ma",
             "vle16.v v8, ({p})",
             "vmsne.vi v0, v8, 0",
             "vsetivli zero, 1, e32, m1, ta, ma",
@@ -277,12 +276,12 @@ pub(crate) fn nonzero_mask_64(coefs: &[i16; 64]) -> Option<u64> {
             "or {mask}, {lo}, {hi}",
             ".option pop",
             p = inout(reg) coefs.as_ptr() => _,
+            vl = in(reg) vl,
             lo = out(reg) _,
             hi = out(reg) _,
             mask = out(reg) mask,
             out("v0") _,
             out("v8") _, out("v9") _, out("v10") _, out("v11") _,
-            out("v16") _,
             options(nostack, readonly),
         );
     }
