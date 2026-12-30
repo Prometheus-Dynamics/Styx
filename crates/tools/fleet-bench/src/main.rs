@@ -11,13 +11,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use styx_block::{
-    HwBlockKind, LiveSession, V4l2JpegEncoder, a733_ve, discover_socket, select_encoder, v4l2_jpeg,
+    HwBlockKind, LiveSession, V4l2JpegEncoder, a733_ve, discover_socket, rkvenc, select_encoder,
+    v4l2_jpeg,
 };
 use styx_codec_api::Converter;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
 use styx_gpu::{DeviceSelect, GpuContext, GpuIsp};
-use styx_h264::{StyxH264, StyxH264Input};
+use styx_h264::{ParameterSets, StyxH264, StyxH264Input};
 use styx_jpeg::{JpegEncoder, PlanarInput};
 use styx_scale::{Lemnos as LemnosScaler, LemnosConvert};
 use styx_simd::SimdPolicy;
@@ -641,7 +642,7 @@ fn bench_gpu_suite(args: &Args) -> bool {
 }
 
 fn bench_jpeg(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Args) {
-    let mut enc = JpegEncoder::new(75);
+    let mut enc = JpegEncoder::new(75).with_threads(args.threads);
     let mut out = Vec::with_capacity(w * h);
     let input = PlanarInput::Nv12 {
         y,
@@ -669,7 +670,12 @@ fn bench_jpeg(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Args) 
     } else {
         "cpu_simd"
     };
-    let extra = format!("out_kb={:.1},q=75,backend={:?}", out.len() as f64 / 1024.0, enc.backend());
+    let extra = format!(
+        "out_kb={:.1},q=75,threads={},backend={:?}",
+        out.len() as f64 / 1024.0,
+        args.threads,
+        enc.backend()
+    );
     print_row(
         name,
         mode,
@@ -679,10 +685,47 @@ fn bench_jpeg(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Args) 
         &extra,
         if valid { "jfif_ok" } else { "BAD_JPEG" },
     );
+
+    if args.threads > 1 {
+        let mut rst_enc = JpegEncoder::new(75)
+            .with_restart_rows(true)
+            .with_threads(args.threads);
+        rst_enc.encode(&input, &mut out).expect("jpeg rst encode");
+        let rst_valid = out.len() >= 4
+            && out[0] == 0xFF
+            && out[1] == 0xD8
+            && out[out.len() - 2] == 0xFF
+            && out[out.len() - 1] == 0xD9;
+        for _ in 0..args.warmup {
+            rst_enc.encode(&input, &mut out).expect("jpeg rst warmup");
+        }
+        let mut rst_times = Vec::with_capacity(args.iters);
+        for _ in 0..args.iters {
+            let t0 = Instant::now();
+            rst_enc.encode(&input, &mut out).expect("jpeg rst encode");
+            rst_times.push(t0.elapsed());
+        }
+        let rst_st = summarize(&mut rst_times);
+        let rst_extra = format!(
+            "out_kb={:.1},q=75,threads={},restart=1,backend={:?}",
+            out.len() as f64 / 1024.0,
+            args.threads,
+            rst_enc.backend()
+        );
+        print_row(
+            &format!("{name}_rst"),
+            mode,
+            &res,
+            args.iters,
+            &rst_st,
+            &rst_extra,
+            if rst_valid { "jfif_ok" } else { "BAD_JPEG" },
+        );
+    }
 }
 
 fn bench_h264_cpu(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Args) {
-    let mut enc = StyxH264::new(28, 30);
+    let mut enc = StyxH264::new(28, 30).with_threads(args.threads);
     let mut out = Vec::with_capacity(w * h);
     // Alternate between two shifted frames so P-frames do real motion search instead of P_Skip.
     let mut y_b = vec![0u8; y.len()];
@@ -723,7 +766,7 @@ fn bench_h264_cpu(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Ar
     let st = summarize(&mut times);
     let res = format!("{w}x{h}");
     let avg_kb = (total_bytes as f64 / args.iters as f64) / 1024.0;
-    let extra = format!("avg_kb={avg_kb:.1},qp=28,gop=30");
+    let extra = format!("avg_kb={avg_kb:.1},qp=28,gop=30,threads={}", args.threads);
     print_row(
         name,
         "sw_h264",
@@ -883,11 +926,13 @@ fn bench_hw_a733_h264(
         }
     };
 
+    let mut sets = ParameterSets::new();
+    let mut annexb = Vec::with_capacity(1280 * 800);
     for (name, w, h, y, uv) in [
         ("h264_hw_a733_640x480", 640u32, 480u32, y640, uv640),
         ("h264_hw_a733_1280x800", 1280u32, 800u32, y1280, uv1280),
     ] {
-        let first = match a733_ve::encode_live_idr(
+        let mut last = match a733_ve::encode_live_idr_into(
             &mut session,
             y,
             uv,
@@ -897,6 +942,8 @@ fn bench_hw_a733_h264(
             w as usize,
             28,
             500,
+            &mut sets,
+            &mut annexb,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -906,10 +953,9 @@ fn bench_hw_a733_h264(
                 continue;
             }
         };
-        let mut last = first;
         let mut failed = false;
         for _ in 0..args.warmup {
-            match a733_ve::encode_live_idr(
+            match a733_ve::encode_live_idr_into(
                 &mut session,
                 y,
                 uv,
@@ -919,6 +965,8 @@ fn bench_hw_a733_h264(
                 w as usize,
                 28,
                 500,
+                &mut sets,
+                &mut annexb,
             ) {
                 Ok(r) => last = r,
                 Err(err) => {
@@ -936,7 +984,7 @@ fn bench_hw_a733_h264(
         let mut times = Vec::with_capacity(args.iters);
         for _ in 0..args.iters {
             let t0 = Instant::now();
-            match a733_ve::encode_live_idr(
+            match a733_ve::encode_live_idr_into(
                 &mut session,
                 y,
                 uv,
@@ -946,6 +994,8 @@ fn bench_hw_a733_h264(
                 w as usize,
                 28,
                 500,
+                &mut sets,
+                &mut annexb,
             ) {
                 Ok(r) => {
                     times.push(t0.elapsed());
@@ -963,7 +1013,7 @@ fn bench_hw_a733_h264(
         if failed || times.is_empty() {
             continue;
         }
-        let verify = match a733_ve::validate_idr_annexb(&last.annexb) {
+        let verify = match a733_ve::validate_idr_annexb(&annexb) {
             Ok(au) => {
                 let _ = (au.nal_headers, au.idr.slice_type);
                 "annexb_sps_pps_idr_ok".to_string()
@@ -974,10 +1024,10 @@ fn bench_hw_a733_h264(
         let extra = format!(
             "dev={},irq=0x{:x},avc=0x{:x},vle_bits={},out_kb={:.1}",
             info.name,
-            last.irq_status,
-            last.avc_status,
-            last.vle_length_bits,
-            last.annexb.len() as f64 / 1024.0
+            last.0,
+            last.1,
+            last.2,
+            annexb.len() as f64 / 1024.0
         );
         print_row(
             name,
@@ -989,6 +1039,133 @@ fn bench_hw_a733_h264(
             &verify,
         );
     }
+}
+
+fn bench_hw_rkvenc_h264(args: &Args, blocks: &[styx_block::CodecBlockInfo]) {
+    let Some(info) = blocks
+        .iter()
+        .find(|b| b.kind == HwBlockKind::Rkvenc && b.job_stream.is_some())
+    else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_rkvenc status=skip reason=\"no rk-mpp:rkvenc codec.block/1 with job_stream\""
+        );
+        return;
+    };
+    let is_580 = info.driver.to_ascii_lowercase().contains("580")
+        || info.name.to_ascii_lowercase().contains("580");
+    let facts_res = if is_580 {
+        rkvenc::vepu580_facts()
+    } else {
+        rkvenc::vepu540_facts()
+    };
+    let Ok(facts) = facts_res else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_rkvenc status=error extra=dev={},driver={} reason=\"failed to build encoder facts\"",
+            info.name, info.driver
+        );
+        return;
+    };
+    let scratch_640 = rkvenc::scratch_bytes(&facts, 640, 480).unwrap_or(0);
+    let scratch_1280 = rkvenc::scratch_bytes(&facts, 1280, 800).unwrap_or(0);
+    if is_580 {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_rkvenc_vepu580 status=skip extra=dev={},driver={},scratch_640={},scratch_1280={} reason=\"VEPU580 RegisterSet runner pending (facts ready)\"",
+            info.name, info.driver, scratch_640, scratch_1280
+        );
+        return;
+    }
+    let client = match styx_lemnos::Client::connect_within(
+        &args.lemnos_socket,
+        "styx-fleet-bench-rkvenc",
+        Duration::from_millis(500),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=h264_hw_rkvenc status=error reason=\"connect: {err}\"");
+            return;
+        }
+    };
+    let Ok(devices) = client.list() else {
+        println!("HWCODEC_BENCH name=h264_hw_rkvenc status=error reason=\"list failed\"");
+        return;
+    };
+    let Some(entry) = devices
+        .iter()
+        .find(|d| d.index == info.index && d.name == info.name)
+    else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_rkvenc status=error reason=\"device {} disappeared\"",
+            info.name
+        );
+        return;
+    };
+    match LiveSession::open(&client, entry, Duration::from_millis(1000)) {
+        Ok(sess) => {
+            let pool = sess.pool();
+            println!(
+                "HWCODEC_BENCH name=h264_hw_rkvenc_vepu540 status=ready extra=dev={},driver={},pool_bufs={},scratch_640={},scratch_1280={}",
+                info.name,
+                info.driver,
+                pool.buffers(),
+                scratch_640,
+                scratch_1280
+            );
+        }
+        Err(err) => {
+            println!(
+                "HWCODEC_BENCH name=h264_hw_rkvenc status=error extra=dev={},driver={} reason=\"open session: {err}\"",
+                info.name, info.driver
+            );
+        }
+    }
+}
+
+fn bench_hw_pisp(args: &Args) {
+    // Check sysfs for a BCM2712 PiSP Back-End V4L2 M2M node (`pispbe`).
+    let mut pisp_nodes = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(v4l2_jpeg::SYSFS_VIDEO4LINUX) {
+        for entry in entries.flatten() {
+            let name = std::fs::read_to_string(entry.path().join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if name.to_ascii_lowercase().contains("pispbe") {
+                pisp_nodes.push((entry.file_name().to_string_lossy().into_owned(), name));
+            }
+        }
+    }
+    pisp_nodes.sort();
+    // Also probe Lemnos `camera.isp/1` devices for PiSP (on `raze-7`/`raze-130`).
+    let mut lemnos_pisp = Vec::new();
+    if let Ok(client) = styx_lemnos::Client::connect_within(
+        &args.lemnos_socket,
+        "styx-fleet-bench-pisp",
+        Duration::from_millis(500),
+    ) && let Ok(devices) = client.list()
+    {
+        for d in devices {
+            if d.driver.to_ascii_lowercase().contains("pisp")
+                || d.name.to_ascii_lowercase().contains("pisp")
+            {
+                lemnos_pisp.push(format!("{}:{}", d.name, d.driver));
+            }
+        }
+    }
+    if pisp_nodes.is_empty() && lemnos_pisp.is_empty() {
+        println!(
+            "HWCODEC_BENCH name=isp_hw_pisp status=skip reason=\"no BCM2712 pispbe V4L2 M2M node or Lemnos PiSP device\""
+        );
+        return;
+    }
+    println!(
+        "HWCODEC_BENCH name=isp_hw_pisp status=detected extra=v4l2_nodes={},lemnos_pisp={}",
+        pisp_nodes
+            .iter()
+            .map(|(dev, name)| format!("{dev}:{name}"))
+            .collect::<Vec<_>>()
+            .join("|"),
+        lemnos_pisp.join("|")
+    );
 }
 
 fn fill_nv12_lease(lease: &mut styx_frame::FrameLease<()>, y: &[u8], uv: &[u8], w: usize, h: usize) {
@@ -1349,6 +1526,8 @@ fn bench_hw_codec_suite(args: &Args, y640: &[u8], uv640: &[u8], y1280: &[u8], uv
 
     bench_hw_jpeg(args, y640, uv640, y1280, uv1280);
     bench_hw_a733_h264(args, &blocks, y640, uv640, y1280, uv1280);
+    bench_hw_rkvenc_h264(args, &blocks);
+    bench_hw_pisp(args);
     bench_lemnos_scaler_and_convert(args, y1280, uv1280);
 }
 
