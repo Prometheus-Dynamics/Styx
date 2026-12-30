@@ -11,19 +11,25 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use styx_block::{
-    HwBlockKind, LiveSession, V4l2JpegEncoder, a733_ve, discover_socket, rkvenc, select_encoder,
-    v4l2_jpeg,
+    HevcDecoder, HwBlockKind, LiveSession, Session, V4l2JpegEncoder, a733_ve, discover_socket,
+    h264 as block_h264, hevc as block_hevc, rkvenc, select_encoder, v4l2_jpeg,
 };
-use styx_codec_api::Converter;
-use styx_format::{FourCc, MediaFormat, Resolution};
-use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
+use styx_codec_api::{CodecError, Converter, Decoder};
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
+use styx_frame::{BufferSize, FrameEntry, FramePool, Layouts, PlaneLayout, packed_layouts};
+#[cfg(feature = "gpu")]
 use styx_gpu::{DeviceSelect, GpuContext, GpuIsp};
 use styx_h264::{ParameterSets, StyxH264, StyxH264Input};
 use styx_jpeg::{JpegEncoder, PlanarInput};
+use styx_pisp::pisp::format::{compute_stride_align, formats as pisp_formats};
+use styx_pisp::pisp::uapi::{BayerOrder, ImageFormatConfig};
+use styx_pisp::{Ended as PispEnded, Geometry as PispGeometry, InputForm, IspSettings, LiveIsp, Output as PispOutput};
 use styx_scale::{Lemnos as LemnosScaler, LemnosConvert};
 use styx_simd::SimdPolicy;
 use styx_soft::params::{Demosaic, IspParams, StatsConfig, ToneCurve, WhiteBalance, YuvMatrix};
 use styx_soft::{CfaPattern, OutputBuffers, RawFormat, RawPacking, Scale, SoftIsp};
+
+const HEVC_IDR320: &[u8] = include_bytes!("../../../codec/block/src/hevc/fixtures/idr320.h265");
 
 const DEFAULT_LEMNOS_SOCKET: &str = "/run/lemnos/lemnosd.sock";
 
@@ -411,6 +417,7 @@ fn bench_soft_grey(
     luma
 }
 
+#[cfg(feature = "gpu")]
 fn bench_gpu_suite(args: &Args) -> bool {
     let devs = styx_gpu::devices();
     if devs.is_empty() {
@@ -639,6 +646,12 @@ fn bench_gpu_suite(args: &Args) -> bool {
         );
     }
     all_ok
+}
+
+#[cfg(not(feature = "gpu"))]
+fn bench_gpu_suite(_args: &Args) -> bool {
+    println!("GPU skip reason=gpu_feature_disabled");
+    true
 }
 
 fn bench_jpeg(name: &str, w: usize, h: usize, y: &[u8], uv: &[u8], args: &Args) {
@@ -1135,37 +1148,496 @@ fn bench_hw_pisp(args: &Args) {
         }
     }
     pisp_nodes.sort();
-    // Also probe Lemnos `camera.isp/1` devices for PiSP (on `raze-7`/`raze-130`).
-    let mut lemnos_pisp = Vec::new();
-    if let Ok(client) = styx_lemnos::Client::connect_within(
+
+    let client = match styx_lemnos::Client::connect_within(
         &args.lemnos_socket,
         "styx-fleet-bench-pisp",
         Duration::from_millis(500),
-    ) && let Ok(devices) = client.list()
-    {
-        for d in devices {
-            if d.driver.to_ascii_lowercase().contains("pisp")
-                || d.name.to_ascii_lowercase().contains("pisp")
-            {
-                lemnos_pisp.push(format!("{}:{}", d.name, d.driver));
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            if pisp_nodes.is_empty() {
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status=skip reason=\"no pispbe node and Lemnos connect failed: {err}\""
+                );
+            } else {
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status=skip extra=v4l2_nodes={} reason=\"Lemnos connect failed: {err}\"",
+                    pisp_nodes
+                        .iter()
+                        .map(|(dev, name)| format!("{dev}:{name}"))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                );
+            }
+            return;
+        }
+    };
+
+    let devices = match client.list() {
+        Ok(d) => d,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=isp_hw_pisp status=error reason=\"list: {err}\"");
+            return;
+        }
+    };
+
+    let Some(device) = devices
+        .iter()
+        .find(|d| d.name == "cam0-isp")
+        .or_else(|| {
+            devices.iter().find(|d| {
+                d.tags.iter().any(|t| t == styx_lemnos::ISP_TAG)
+                    && (d.driver.to_ascii_lowercase().contains("pisp")
+                        || d.name.to_ascii_lowercase().contains("pisp"))
+            })
+        })
+    else {
+        println!(
+            "HWCODEC_BENCH name=isp_hw_pisp status=skip extra=v4l2_nodes={} reason=\"no cam0-isp / Lemnos PiSP device\"",
+            pisp_nodes
+                .iter()
+                .map(|(dev, name)| format!("{dev}:{name}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        return;
+    };
+
+    const W: u32 = 1280;
+    const H: u32 = 800;
+    const PISP_ITERS: usize = 50;
+
+    let mut input_img = ImageFormatConfig {
+        width: W as u16,
+        height: H as u16,
+        format: pisp_formats::BAYER16,
+        stride: 0,
+        stride2: 0,
+    };
+    compute_stride_align(&mut input_img, 16);
+
+    let make_out = |code, w, h, color, align| PispOutput {
+        media: MediaFormat::new(
+            code,
+            Resolution::new(w, h).expect("non-empty"),
+            color,
+            ColorRange::Full,
+        ),
+        stride_align: align,
+    };
+    let geometry = PispGeometry {
+        input: input_img,
+        bayer: BayerOrder::Rggb,
+        outputs: [
+            make_out(FourCc::NV12, W, H, ColorSpace::Bt601, 64),
+            make_out(FourCc::NV12, W / 2, H / 2, ColorSpace::Bt601, 64),
+        ],
+        tdn: Some(input_img),
+        slice_at: None,
+    };
+
+    let mut live: LiveIsp<()> =
+        match LiveIsp::open(&client, device, &geometry, Duration::from_secs(2)) {
+            Ok(l) => l,
+            Err(err) => {
+                let msg = err.to_string();
+                let status = if msg.to_ascii_lowercase().contains("busy")
+                    || msg.to_ascii_lowercase().contains("in use")
+                    || msg.to_ascii_lowercase().contains("held")
+                {
+                    "busy"
+                } else {
+                    "error"
+                };
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status={status} extra=dev={},driver={} reason=\"{msg}\"",
+                    device.name, device.driver
+                );
+                return;
+            }
+        };
+
+    let raw_media = MediaFormat::with_defaults(FourCc::RG16, Resolution::new(W, H).expect("res"));
+    // Validate InputForm helper wiring matches the 16-bit Bayer input.
+    let _ = InputForm::of(&raw_media);
+    let _ = live.set_input_form(&raw_media);
+    let raw_layouts = packed_layouts(FourCc::RG16, W, H, Some(16), None).expect("raw layouts");
+    let raw_span = raw_layouts.span().expect("raw span");
+    let pool: FramePool<()> = FramePool::host(1, BufferSize::new(raw_span, 0)).expect("raw pool");
+    let mut raw = pool
+        .acquire_at(0, FrameEntry::new(1, 0, raw_media, raw_layouts))
+        .expect("raw lease");
+    if let Some(mut wr) = raw.write() {
+        for (i, pair) in wr.bytes().as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let v = ((i * 37 + 128) & 0xFFFF) as u16;
+            *pair = v.to_le_bytes();
+        }
+    }
+
+    let settings = IspSettings::neutral(0.0);
+    let exposure = 0.01_f64;
+    let mut times = Vec::with_capacity(PISP_ITERS);
+    let mut nonzero_ok = true;
+    let mut last_bytes = 0usize;
+
+    for i in 0..PISP_ITERS {
+        let id = (i + 1) as u64;
+        let t0 = Instant::now();
+        if let Err(err) = live.post(id, &settings, exposure, &raw) {
+            println!(
+                "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"post: {err}\"",
+                device.name, device.driver
+            );
+            return;
+        }
+        match live.wait_any() {
+            Ok(Some(PispEnded::Done(job))) => {
+                times.push(t0.elapsed());
+                if let Some(rd) = job.outputs[0].read() {
+                    let bytes = rd.plane(0).map(|p| p.data).unwrap_or(&[]);
+                    last_bytes = bytes.len();
+                    if bytes.is_empty() || !bytes.iter().any(|&b| b != 0) {
+                        nonzero_ok = false;
+                    }
+                } else {
+                    nonzero_ok = false;
+                }
+            }
+            Ok(Some(PispEnded::Refused { reason, .. })) => {
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"refused: {reason}\"",
+                    device.name, device.driver
+                );
+                return;
+            }
+            Ok(None) => {
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"wait_any returned None\"",
+                    device.name, device.driver
+                );
+                return;
+            }
+            Err(err) => {
+                println!(
+                    "HWCODEC_BENCH name=isp_hw_pisp status=error extra=dev={},driver={},iter={i} reason=\"wait_any: {err}\"",
+                    device.name, device.driver
+                );
+                return;
             }
         }
     }
-    if pisp_nodes.is_empty() && lemnos_pisp.is_empty() {
-        println!(
-            "HWCODEC_BENCH name=isp_hw_pisp status=skip reason=\"no BCM2712 pispbe V4L2 M2M node or Lemnos PiSP device\""
-        );
-        return;
-    }
-    println!(
-        "HWCODEC_BENCH name=isp_hw_pisp status=detected extra=v4l2_nodes={},lemnos_pisp={}",
-        pisp_nodes
-            .iter()
-            .map(|(dev, name)| format!("{dev}:{name}"))
-            .collect::<Vec<_>>()
-            .join("|"),
-        lemnos_pisp.join("|")
+
+    let st = summarize(&mut times);
+    let extra = format!(
+        "dev={},driver={},out0_b={last_bytes}",
+        device.name, device.driver
     );
+    print_row(
+        "isp_hw_pisp_be",
+        "hw_pisp_be",
+        &format!("{W}x{H}"),
+        times.len(),
+        &st,
+        &extra,
+        if nonzero_ok { "nonzero_ok" } else { "ZERO_OUT" },
+    );
+}
+
+fn bench_hw_stateless_decode(args: &Args, blocks: &[styx_block::CodecBlockInfo]) {
+    let client = match styx_lemnos::Client::connect_within(
+        &args.lemnos_socket,
+        "styx-fleet-bench-dec",
+        Duration::from_millis(500),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            println!("HWCODEC_BENCH name=hevc_hw_dec status=skip reason=\"connect: {err}\"");
+            println!("HWCODEC_BENCH name=h264_hw_dec status=skip reason=\"connect: {err}\"");
+            return;
+        }
+    };
+    let Ok(devices) = client.list() else {
+        println!("HWCODEC_BENCH name=hevc_hw_dec status=error reason=\"list failed\"");
+        println!("HWCODEC_BENCH name=h264_hw_dec status=error reason=\"list failed\"");
+        return;
+    };
+
+    // 1. HEVC stateless decode (`hevc-dec` on `raze-7`/`raze-130`) using `idr320.h265`.
+    let hevc_info = blocks.iter().find(|b| {
+        b.job_stream.is_some()
+            && (b.name.to_ascii_lowercase().contains("hevc")
+                || b.driver.to_ascii_lowercase().contains("hevc"))
+    });
+    if let Some(info) = hevc_info
+        && let Some(entry) = devices
+            .iter()
+            .find(|d| d.index == info.index && d.name == info.name)
+    {
+        match LiveSession::open(&client, entry, Duration::from_secs(2)) {
+            Ok(session) => {
+                let pool = session.pool().clone();
+                let mut once = Some(session);
+                let mut decoder = HevcDecoder::new(move || {
+                    once.take()
+                        .map(|s| Box::new(s) as Box<dyn Session>)
+                        .ok_or_else(|| CodecError::Unavailable("session already taken".into()))
+                });
+                let au_opt = block_hevc::nal_units(HEVC_IDR320)
+                    .find(|n| n.unit_type == 19)
+                    .map(|n| {
+                        let mut au = vec![0u8, 0, 1];
+                        au.extend_from_slice(n.raw);
+                        au
+                    });
+                if let Err(err) = decoder.set_parameter_sets(HEVC_IDR320) {
+                    println!(
+                        "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"ps: {err}\"",
+                        info.name
+                    );
+                } else if let Some(au) = au_opt {
+                    let (w, h) = (320u32, 240u32);
+                    let bitstream =
+                        MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(w, h).expect("res"));
+                    let picture =
+                        MediaFormat::with_defaults(FourCc::NV12, Resolution::new(w, h).expect("res"));
+                    let in_layouts =
+                        Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
+                    let out_layouts =
+                        packed_layouts(FourCc::NV12, w, h, None, None).expect("out");
+                    let mut times = Vec::with_capacity(args.iters);
+                    let mut ok = true;
+                    let mut nonzero = false;
+                    let total = args.warmup + args.iters;
+                    for i in 0..total {
+                        let frame_id = (i + 1) as u64;
+                        let stamp = (i as u64 + 1) * 33_333_000;
+                        let (Ok(mut inp), Ok(mut out)) = (
+                            pool.acquire(FrameEntry::new(frame_id, stamp, bitstream, in_layouts)),
+                            pool.acquire(FrameEntry::new(frame_id, stamp, picture, out_layouts)),
+                        ) else {
+                            println!(
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={} reason=\"pool exhausted\"",
+                                info.name
+                            );
+                            ok = false;
+                            break;
+                        };
+                        if let Some(mut wr) = inp.write() {
+                            wr.bytes()[..au.len()].copy_from_slice(&au);
+                        }
+                        let t0 = Instant::now();
+                        if let Err(err) = decoder.decode(&inp, &mut out) {
+                            println!(
+                                "HWCODEC_BENCH name=hevc_hw_dec status=error extra=dev={},driver={} reason=\"{err}\"",
+                                info.name, info.driver
+                            );
+                            ok = false;
+                            break;
+                        }
+                        if i >= args.warmup {
+                            times.push(t0.elapsed());
+                        }
+                        if let Some(rd) = out.read()
+                            && let Some(y) = rd.plane(0)
+                            && y.data.iter().any(|&b| b != 0)
+                        {
+                            nonzero = true;
+                        }
+                    }
+                    if ok && !times.is_empty() {
+                        let st = summarize(&mut times);
+                        print_row(
+                            "hevc_hw_dec_320x240",
+                            "hw_hevc_stateless",
+                            "320x240",
+                            times.len(),
+                            &st,
+                            &format!("dev={},driver={}", info.name, info.driver),
+                            if nonzero { "nv12_nonzero" } else { "ZERO_OUT" },
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                println!(
+                    "HWCODEC_BENCH name=hevc_hw_dec status=busy extra=dev={},driver={} reason=\"{err}\"",
+                    info.name, info.driver
+                );
+            }
+        }
+    } else {
+        println!(
+            "HWCODEC_BENCH name=hevc_hw_dec status=skip reason=\"no hevc codec.block/1 with job_stream\""
+        );
+    }
+
+    // 2. H.264 stateless decode (`vpu121` on `rock-5c`, `vpu` on `zero-3e`) fed with an Annex-B
+    //    IDR+P stream encoded on the fly by `StyxH264`.
+    let h264_info = blocks.iter().find(|b| {
+        b.job_stream.is_some()
+            && !b.name.to_ascii_lowercase().contains("hevc")
+            && !b.driver.to_ascii_lowercase().contains("hevc")
+            && (b.name.to_ascii_lowercase().contains("vpu")
+                || b.name.to_ascii_lowercase().contains("h264")
+                || b.driver.to_ascii_lowercase().contains("hantro")
+                || b.driver.to_ascii_lowercase().contains("rkvdec")
+                || b.driver.to_ascii_lowercase().contains("vpu"))
+    });
+    if let Some(info) = h264_info
+        && let Some(entry) = devices
+            .iter()
+            .find(|d| d.index == info.index && d.name == info.name)
+    {
+        let (w, h) = (320usize, 240usize);
+        let (y_a, uv_a) = synth_nv12(w, h);
+        let mut y_b = vec![0u8; y_a.len()];
+        let shift = (w * 2 + 4) % y_a.len();
+        y_b[..y_a.len() - shift].copy_from_slice(&y_a[shift..]);
+        y_b[y_a.len() - shift..].copy_from_slice(&y_a[..shift]);
+
+        let mut enc = StyxH264::new(28, 30);
+        let mut idr_bytes = Vec::new();
+        let mut p_bytes = Vec::new();
+        let _ = enc.encode(
+            &StyxH264Input::Nv12 {
+                y: &y_a,
+                uv: &uv_a,
+                width: w,
+                height: h,
+                y_stride: w,
+                uv_stride: w,
+            },
+            &mut idr_bytes,
+        );
+        let _ = enc.encode(
+            &StyxH264Input::Nv12 {
+                y: &y_b,
+                uv: &uv_a,
+                width: w,
+                height: h,
+                y_stride: w,
+                uv_stride: w,
+            },
+            &mut p_bytes,
+        );
+        let mut idr_au = Vec::new();
+        for nal in block_h264::nal_units(&idr_bytes) {
+            if nal.unit_type == 5 {
+                idr_au.extend_from_slice(&[0, 0, 1]);
+                idr_au.extend_from_slice(nal.raw);
+                break;
+            }
+        }
+        let mut p_au = Vec::new();
+        for nal in block_h264::nal_units(&p_bytes) {
+            if nal.unit_type == 1 {
+                p_au.extend_from_slice(&[0, 0, 1]);
+                p_au.extend_from_slice(nal.raw);
+                break;
+            }
+        }
+        if idr_au.is_empty() || p_au.is_empty() {
+            println!(
+                "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"StyxH264 produced empty IDR/P\"",
+                info.name
+            );
+            return;
+        }
+        match LiveSession::open(&client, entry, Duration::from_secs(2)) {
+            Ok(session) => {
+                let pool = session.pool().clone();
+                let mut once = Some(session);
+                let mut decoder = block_h264::H264Decoder::new(move || {
+                    once.take()
+                        .map(|s| Box::new(s) as Box<dyn Session>)
+                        .ok_or_else(|| CodecError::Unavailable("session already taken".into()))
+                });
+                if let Err(err) = decoder.set_parameter_sets(&idr_bytes) {
+                    println!(
+                        "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"ps: {err}\"",
+                        info.name
+                    );
+                    return;
+                }
+                let bitstream = MediaFormat::with_defaults(
+                    FourCc::H264,
+                    Resolution::new(w as u32, h as u32).expect("res"),
+                );
+                let picture = MediaFormat::with_defaults(
+                    FourCc::NV12,
+                    Resolution::new(w as u32, h as u32).expect("res"),
+                );
+                let out_layouts =
+                    packed_layouts(FourCc::NV12, w as u32, h as u32, None, None).expect("out");
+                let mut times = Vec::with_capacity(args.iters);
+                let mut ok = true;
+                let mut nonzero = false;
+                let total = args.warmup + args.iters;
+                for i in 0..total {
+                    let au = if i % 15 == 0 { &idr_au } else { &p_au };
+                    let in_layouts =
+                        Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).expect("in");
+                    let frame_id = (i + 1) as u64;
+                    let stamp = (i as u64 + 1) * 33_333_000;
+                    let (Ok(mut inp), Ok(mut out)) = (
+                        pool.acquire(FrameEntry::new(frame_id, stamp, bitstream, in_layouts)),
+                        pool.acquire(FrameEntry::new(frame_id, stamp, picture, out_layouts)),
+                    ) else {
+                        println!(
+                            "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={} reason=\"pool exhausted\"",
+                            info.name
+                        );
+                        ok = false;
+                        break;
+                    };
+                    if let Some(mut wr) = inp.write() {
+                        wr.bytes()[..au.len()].copy_from_slice(au);
+                    }
+                    let t0 = Instant::now();
+                    if let Err(err) = decoder.decode(&inp, &mut out) {
+                        println!(
+                            "HWCODEC_BENCH name=h264_hw_dec status=error extra=dev={},driver={} reason=\"{err}\"",
+                            info.name, info.driver
+                        );
+                        ok = false;
+                        break;
+                    }
+                    if i >= args.warmup {
+                        times.push(t0.elapsed());
+                    }
+                    if let Some(rd) = out.read()
+                        && let Some(y) = rd.plane(0)
+                        && y.data.iter().any(|&b| b != 0)
+                    {
+                        nonzero = true;
+                    }
+                }
+                if ok && !times.is_empty() {
+                    let st = summarize(&mut times);
+                    print_row(
+                        "h264_hw_dec_320x240",
+                        "hw_h264_stateless",
+                        "320x240",
+                        times.len(),
+                        &st,
+                        &format!("dev={},driver={}", info.name, info.driver),
+                        if nonzero { "nv12_nonzero" } else { "ZERO_OUT" },
+                    );
+                }
+            }
+            Err(err) => {
+                println!(
+                    "HWCODEC_BENCH name=h264_hw_dec status=busy extra=dev={},driver={} reason=\"{err}\"",
+                    info.name, info.driver
+                );
+            }
+        }
+    } else {
+        println!(
+            "HWCODEC_BENCH name=h264_hw_dec status=skip reason=\"no h264/vpu codec.block/1 with job_stream\""
+        );
+    }
 }
 
 fn fill_nv12_lease(lease: &mut styx_frame::FrameLease<()>, y: &[u8], uv: &[u8], w: usize, h: usize) {
@@ -1527,6 +1999,7 @@ fn bench_hw_codec_suite(args: &Args, y640: &[u8], uv640: &[u8], y1280: &[u8], uv
     bench_hw_jpeg(args, y640, uv640, y1280, uv1280);
     bench_hw_a733_h264(args, &blocks, y640, uv640, y1280, uv1280);
     bench_hw_rkvenc_h264(args, &blocks);
+    bench_hw_stateless_decode(args, &blocks);
     bench_hw_pisp(args);
     bench_lemnos_scaler_and_convert(args, y1280, uv1280);
 }

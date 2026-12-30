@@ -11,15 +11,20 @@ repository.workspace = true
 name = "styx-fleet-bench"
 path = "src/main.rs"
 
+[features]
+default = ["gpu"]
+gpu = ["dep:styx-gpu"]
+
 [dependencies]
 styx-block = { path = "../../codec/block" }
 styx-codec-api = { path = "../../codec/codec-api" }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame" }
-styx-gpu = { path = "../../isp/gpu", features = ["vulkan"] }
+styx-gpu = { path = "../../isp/gpu", features = ["vulkan"], optional = true }
 styx-h264 = { path = "../../codec/h264" }
 styx-jpeg = { path = "../../codec/jpeg" }
 styx-lemnos = { path = "../../core/lemnos" }
+styx-pisp = { path = "../../isp/pisp" }
 styx-scale = { path = "../../codec/scale" }
 styx-simd = { path = "../../core/simd" }
 styx-soft = { path = "../../isp/soft" }
