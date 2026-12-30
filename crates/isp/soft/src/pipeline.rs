@@ -21,6 +21,9 @@ pub(crate) struct Source<'a> {
     pub data: &'a [u8],
     pub stride: usize,
     pub packing: RawPacking,
+    /// True when the input mapping is uncached / write-combined (e.g. `dma_alloc_coherent`),
+    /// so each row is staged once sequentially into L1 before unpacking.
+    pub uncached: bool,
 }
 
 /// Which part of the frame a call makes, and how: output pixel `(0, 0)` and the mosaic around
@@ -239,9 +242,10 @@ impl Worker {
         let (x0, w) = (g.fx0, g.fw);
         let row = &mut self.slots[slot];
         let raw_span = src.row(ry, src.span(x0, w));
-        // Stage raw row into L1 cache once sequentially (avoids repeated reads from
-        // non-cacheable DMA-BUF mappings such as dma_alloc_coherent on A733).
-        let bytes = if raw_span.len() <= self.raw_row.len() {
+        // Stage raw row into L1 cache once sequentially only for uncached / write-combined
+        // DMA-BUF mappings (such as dma_alloc_coherent on A733); skip redundant memcpy for
+        // normal cached RAM.
+        let bytes = if src.uncached && raw_span.len() <= self.raw_row.len() {
             let staged = &mut self.raw_row[..raw_span.len()];
             staged.copy_from_slice(raw_span);
             &*staged
@@ -811,6 +815,47 @@ impl Worker {
                 };
                 let dest = Dest::LumaChroma(y1, u_row, v_row);
                 self.colour_row(p, src, g, o0 + i + 1, 1, dest);
+            } else if let Arith::Int(ip) = &p.arith
+                && simd::has_fused_bilinear_lut_yuv()
+                && matches!(g.sample, Sample::Full)
+                && p.demosaic == Demosaic::Bilinear
+                && ip.ccm.is_none()
+                && ip.poly.is_none()
+                && let Some(lut) = ip.lut.as_deref()
+            {
+                let my0 = Self::mosaic_row(g, o0 + i) as isize;
+                let s0 = self.front(p, src, g, my0 - 1);
+                let s1 = self.front(p, src, g, my0);
+                let s2 = self.front(p, src, g, my0 + 1);
+                let s3 = self.front(p, src, g, my0 + 2);
+                let col = g.col();
+                let kind0 = RowKind::of(p.pattern.into(), my0 as usize);
+                let (interleaved, u_row, v_row) = match &mut v {
+                    None => (true, &mut u_row[..ow], &mut [][..]),
+                    Some((v, v_stride)) => (
+                        false,
+                        &mut u_row[..ow / 2],
+                        &mut v[i / 2 * *v_stride..][..ow / 2],
+                    ),
+                };
+                simd::bilinear_lut_yuv420_rows(
+                    [
+                        &self.slots[s0][col - 1..],
+                        &self.slots[s1][col - 1..],
+                        &self.slots[s2][col - 1..],
+                        &self.slots[s3][col - 1..],
+                    ],
+                    y0,
+                    y1,
+                    u_row,
+                    v_row,
+                    ow,
+                    kind0,
+                    lut.full(),
+                    &p.yuv,
+                    interleaved,
+                );
+                self.stats_after(p, src, g, o0 + i);
             } else if let Arith::Int(ip) = &p.arith
                 && simd::has_fused_quad_yuv()
                 && matches!(g.sample, Sample::Quads { step: 1 })

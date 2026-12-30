@@ -109,6 +109,7 @@ pub struct SoftIsp {
     stall: Option<StallReport>,
     lsc_tolerance: f32,
     statistics: bool,
+    uncached_input: bool,
     /// Scratch of the output picture's stages (the planes of two passes).
     post_scratch: PostScratch,
 }
@@ -147,8 +148,16 @@ impl SoftIsp {
             stall: None,
             lsc_tolerance: 0.0,
             statistics: true,
+            uncached_input: false,
             post_scratch: PostScratch::default(),
         })
+    }
+
+    /// Tells the pipeline whether the raw input mapping is CPU-uncached / write-combined (so it
+    /// stages each row once into L1 cache before unpacking). Defaults to `false` for normal
+    /// cached RAM.
+    pub fn set_uncached_input(&mut self, uncached: bool) {
+        self.uncached_input = uncached;
     }
 
     /// Process each frame in row bands on `threads` threads: the calling thread and
@@ -479,6 +488,7 @@ impl SoftIsp {
             data: input,
             stride,
             packing: self.format.packing,
+            uncached: self.uncached_input,
         })
     }
 

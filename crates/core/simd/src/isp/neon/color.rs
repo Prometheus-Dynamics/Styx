@@ -2,7 +2,7 @@
 
 use core::arch::aarch64::*;
 
-use crate::isp::YuvCoeffs;
+use crate::isp::{RowKind, YuvCoeffs};
 use styx_format::CfaOrder;
 
 /// # Safety
@@ -264,8 +264,60 @@ pub(in crate::isp) unsafe fn lut8(lut: &[u8; 4096], v: uint16x8_t) -> u64 {
     }
 }
 
+/// Four LUT bytes from a packed little-endian `u64` of 4 `u16` samples, clamped to `<= 4095`.
+#[inline(always)]
+fn lut4_u64_clamped(lut: &[u8; 4096], w: u64) -> u64 {
+    let idx = |k: u32| ((w >> (16 * k)) as usize & 0xFFFF).min(4095);
+    u64::from(lut[idx(0)])
+        | (u64::from(lut[idx(1)]) << 8)
+        | (u64::from(lut[idx(2)]) << 16)
+        | (u64::from(lut[idx(3)]) << 24)
+}
+
+/// Four LUT bytes from a packed little-endian `u64` of 4 `u16` samples guaranteed `<= 4095`.
+#[inline(always)]
+fn lut4_u64_noclamp(lut: &[u8; 4096], w: u64) -> u64 {
+    let idx = |k: u32| (w >> (16 * k)) as usize & 0xFFF;
+    u64::from(lut[idx(0)])
+        | (u64::from(lut[idx(1)]) << 8)
+        | (u64::from(lut[idx(2)]) << 16)
+        | (u64::from(lut[idx(3)]) << 24)
+}
+
+/// Clamp-free 4096-entry LUT lookup when the caller guarantees every input sample is `<= 4095`.
+///
+/// # Safety
+/// As [`lut`]; every sample in `src[..width]` must satisfy `<= 4095` (otherwise output is masked
+/// to `& 0xFFF`).
+#[allow(dead_code)]
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn lut_noclamp(
+    src: &[u16],
+    dst: &mut [u8],
+    lut: &[u8; 4096],
+    width: usize,
+) -> usize {
+    let mut x = 0;
+    // SAFETY: 8 samples read and 8 bytes written at `x`, bounds checked by loop condition.
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while x + 8 <= width {
+            let a = u64::from_le(sp.add(x).cast::<u64>().read_unaligned());
+            let b = u64::from_le(sp.add(x + 4).cast::<u64>().read_unaligned());
+            let w = lut4_u64_noclamp(lut, a) | (lut4_u64_noclamp(lut, b) << 32);
+            dp.add(x).cast::<u64>().write_unaligned(w.to_le());
+            x += 8;
+        }
+    }
+    x
+}
+
 /// # Safety
 /// As [`ccm`]; `src` holds `width` samples, `dst` `width` bytes.
+///
+/// Uses direct GPR `u64` loads (`ldp` on AArch64) instead of `vld1q_u16 + vminq_u16 +
+/// vgetq_lane_u64` to eliminate NEON→GPR domain-crossing stalls.
 #[target_feature(enable = "neon")]
 pub(in crate::isp) unsafe fn lut(
     src: &[u16],
@@ -276,17 +328,142 @@ pub(in crate::isp) unsafe fn lut(
     let mut x = 0;
     // SAFETY: 16 (or 8) samples read and bytes written at `x`, bounds checked by loop condition.
     unsafe {
-        while x + 16 <= width {
-            let w0 = lut8(lut, vld1q_u16(src.as_ptr().add(x)));
-            let w1 = lut8(lut, vld1q_u16(src.as_ptr().add(x + 8)));
-            core::ptr::write_unaligned(dst.as_mut_ptr().add(x).cast::<u64>(), w0.to_le());
-            core::ptr::write_unaligned(dst.as_mut_ptr().add(x + 8).cast::<u64>(), w1.to_le());
-            x += 16;
-        }
-        if x + 8 <= width {
-            let w = lut8(lut, vld1q_u16(src.as_ptr().add(x)));
-            core::ptr::write_unaligned(dst.as_mut_ptr().add(x).cast::<u64>(), w.to_le());
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while x + 8 <= width {
+            let a = u64::from_le(sp.add(x).cast::<u64>().read_unaligned());
+            let b = u64::from_le(sp.add(x + 4).cast::<u64>().read_unaligned());
+            let w = lut4_u64_clamped(lut, a) | (lut4_u64_clamped(lut, b) << 32);
+            dp.add(x).cast::<u64>().write_unaligned(w.to_le());
             x += 8;
+        }
+    }
+    x
+}
+
+/// Fused full-scale bilinear demosaic + 4096-entry tone LUT + 4:2:0 YUV output for a pair of
+/// rows (`r0..r3` are the four consecutive padded mosaic rows covering row 0 `[r0,r1,r2]` and
+/// row 1 `[r1,r2,r3]`, each holding `width + 2` samples).
+///
+/// Eliminates intermediate `rgb16` and `rgb8` row buffers and separate tone/YUV passes.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); each of `rows` holds `width + 2` samples, `y0`/`y1`
+/// hold `width` bytes, and `u`/`v` hold `width` (if `interleaved`) or `width / 2` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isp) unsafe fn bilinear_lut_yuv420(
+    rows: [&[u16]; 4],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    kind0: RowKind,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> usize {
+    if width < 16 {
+        return 0;
+    }
+    let kind1 = RowKind {
+        green_even: !kind0.green_even,
+        x_is_red: !kind0.x_is_red,
+    };
+    let [r0, r1, r2, r3] = rows;
+    let mut x = 0usize;
+    // SAFETY: `width >= 16`, every row holds `width + 2` samples, and each loop step writes
+    // 16 bytes to `y0`/`y1` and 16 (interleaved) or 8 bytes to `u`/`v`.
+    unsafe {
+        let mask0 = if kind0.green_even {
+            vreinterpretq_u16_u32(vdupq_n_u32(0x0000_FFFF))
+        } else {
+            vreinterpretq_u16_u32(vdupq_n_u32(0xFFFF_0000))
+        };
+        let mask1 = vmvnq_u16(mask0);
+        let ky = c.y.map(|k| vdup_n_u8(k as u8));
+        let y_off = vdup_n_u8(c.y_offset as u8);
+        let (ku, kv) = (ChromaTerms::new(&c.u), ChromaTerms::new(&c.v));
+        let luma = |px: [uint8x16_t; 3]| {
+            let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
+                let s = vmlal_u8(vmlal_u8(vmull_u8(r, ky[0]), g, ky[1]), b, ky[2]);
+                vqadd_u8(vrshrn_n_u16::<8>(s), y_off)
+            };
+            let lo = half(vget_low_u8(px[0]), vget_low_u8(px[1]), vget_low_u8(px[2]));
+            let hi = half(
+                vget_high_u8(px[0]),
+                vget_high_u8(px[1]),
+                vget_high_u8(px[2]),
+            );
+            vcombine_u8(lo, hi)
+        };
+        let pack = |lo: u64, hi: u64| {
+            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
+        };
+
+        let mut w0 = vld1q_u16(r0.as_ptr());
+        let mut w1 = vld1q_u16(r1.as_ptr());
+        let mut w2 = vld1q_u16(r2.as_ptr());
+        let mut w3 = vld1q_u16(r3.as_ptr());
+
+        while x + 16 <= width {
+            // First 8 pixels (`x..x+8`).
+            let n0a = vld1q_u16(r0.as_ptr().add(x + 8));
+            let n1a = vld1q_u16(r1.as_ptr().add(x + 8));
+            let n2a = vld1q_u16(r2.as_ptr().add(x + 8));
+            let n3a = vld1q_u16(r3.as_ptr().add(x + 8));
+
+            let (ra0, ga0, ba0) =
+                super::bayer::bilinear8_row_win([w0, w1, w2], [n0a, n1a, n2a], mask0, kind0.x_is_red);
+            let (ra1, ga1, ba1) =
+                super::bayer::bilinear8_row_win([w1, w2, w3], [n1a, n2a, n3a], mask1, kind1.x_is_red);
+            let (r0_lo, g0_lo, b0_lo) = (lut8(lut, ra0), lut8(lut, ga0), lut8(lut, ba0));
+            let (r1_lo, g1_lo, b1_lo) = (lut8(lut, ra1), lut8(lut, ga1), lut8(lut, ba1));
+
+            // Second 8 pixels (`x+8..x+16`).
+            let (n0b, n1b, n2b, n3b) = if x + 24 <= width {
+                (
+                    vld1q_u16(r0.as_ptr().add(x + 16)),
+                    vld1q_u16(r1.as_ptr().add(x + 16)),
+                    vld1q_u16(r2.as_ptr().add(x + 16)),
+                    vld1q_u16(r3.as_ptr().add(x + 16)),
+                )
+            } else {
+                let tail = |row: &[u16]| -> uint16x8_t {
+                    let p32 = row.as_ptr().add(x + 16).cast::<u32>().read_unaligned();
+                    vreinterpretq_u16_u32(vdupq_n_u32(p32))
+                };
+                (tail(r0), tail(r1), tail(r2), tail(r3))
+            };
+            let (rb0, gb0, bb0) =
+                super::bayer::bilinear8_row_win([n0a, n1a, n2a], [n0b, n1b, n2b], mask0, kind0.x_is_red);
+            let (rb1, gb1, bb1) =
+                super::bayer::bilinear8_row_win([n1a, n2a, n3a], [n1b, n2b, n3b], mask1, kind1.x_is_red);
+            let (r0_hi, g0_hi, b0_hi) = (lut8(lut, rb0), lut8(lut, gb0), lut8(lut, bb0));
+            let (r1_hi, g1_hi, b1_hi) = (lut8(lut, rb1), lut8(lut, gb1), lut8(lut, bb1));
+
+            let rgb0 = [pack(r0_lo, r0_hi), pack(g0_lo, g0_hi), pack(b0_lo, b0_hi)];
+            let rgb1 = [pack(r1_lo, r1_hi), pack(g1_lo, g1_hi), pack(b1_lo, b1_hi)];
+            vst1q_u8(y0.as_mut_ptr().add(x), luma(rgb0));
+            vst1q_u8(y1.as_mut_ptr().add(x), luma(rgb1));
+            let mean: [int16x8_t; 3] = core::array::from_fn(|ch| {
+                let s = vpaddlq_u8(rgb0[ch]);
+                let s = vpadalq_u8(s, rgb1[ch]);
+                vreinterpretq_s16_u16(vrshrq_n_u16::<2>(s))
+            });
+            let (cu, cv) = (ku.apply(mean), kv.apply(mean));
+            if interleaved {
+                vst2_u8(u.as_mut_ptr().add(x), uint8x8x2_t(cu, cv));
+            } else {
+                vst1_u8(u.as_mut_ptr().add(x / 2), cu);
+                vst1_u8(v.as_mut_ptr().add(x / 2), cv);
+            }
+            w0 = n0b;
+            w1 = n1b;
+            w2 = n2b;
+            w3 = n3b;
+            x += 16;
         }
     }
     x

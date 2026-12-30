@@ -282,6 +282,25 @@ pub(super) fn quad_rgb_narrow_yuv_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn bilinear_lut_yuv420_rows(
+    rows: [&[u16]; 4],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    kind0: RowKind,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized all slices for `width`.
+    done(unsafe {
+        color::bilinear_lut_yuv420(rows, y0, y1, u, v, width, kind0, lut, c, interleaved)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn quad_rgb_lut_yuv_rows(
     top0: &[u16],
     bot0: &[u16],

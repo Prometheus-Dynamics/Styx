@@ -1037,6 +1037,87 @@ pub fn quad_rgb_narrow_yuv_rows(
     })
 }
 
+/// Whether [`bilinear_lut_yuv420_rows`] has a vector leaf on the current CPU.
+pub fn has_fused_bilinear_lut_yuv() -> bool {
+    if !crate::vector_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    {
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Fused full-scale bilinear demosaic + 4096-entry tone LUT + 4:2:0 YUV output for a pair of
+/// rows (no CCM).
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_lut_yuv420_rows(
+    rows: [&[u16]; 4],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    kind0: RowKind,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> SimdBackend {
+    debug_assert!(width.is_multiple_of(2));
+    let rows = rows.map(|r| &r[..width + 2]);
+    let (y0, y1) = (&mut y0[..width], &mut y1[..width]);
+    let (u, v) = if interleaved {
+        (&mut u[..width], &mut v[..0])
+    } else {
+        (&mut u[..width / 2], &mut v[..width / 2])
+    };
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::bilinear_lut_yuv420_rows(
+                rows,
+                y0,
+                y1,
+                &mut *u,
+                &mut *v,
+                width,
+                kind0,
+                lut,
+                c,
+                interleaved,
+            );
+        }
+    }
+    finish(outcome, width, |d, n| {
+        debug_assert!(d.is_multiple_of(2));
+        let (uo, vo) = if interleaved { (d, 0) } else { (d / 2, d / 2) };
+        let k0 = if d.is_multiple_of(2) {
+            kind0
+        } else {
+            RowKind {
+                green_even: !kind0.green_even,
+                x_is_red: kind0.x_is_red,
+            }
+        };
+        scalar::bilinear_lut_yuv420_rows(
+            rows.map(|r| &r[d..]),
+            &mut y0[d..],
+            &mut y1[d..],
+            &mut u[uo..],
+            &mut v[vo..],
+            n,
+            k0,
+            lut,
+            c,
+            interleaved,
+        )
+    })
+}
+
 /// Whether [`quad_rgb_lut_yuv_rows`] has a vector leaf on the current CPU.
 pub fn has_fused_quad_lut_yuv() -> bool {
     if !crate::vector_enabled() {

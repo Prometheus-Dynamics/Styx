@@ -186,6 +186,7 @@ impl SoftIspStage {
         };
 
         self.isp.set_statistics(stats.is_some());
+        self.isp.set_uncached_input(input.is_cpu_uncached());
         let got: Option<IspStats> = self.isp.process(plane.data, plane.stride, scale, buffers)?;
         if let (Some(stats), Some(got)) = (stats, got) {
             got.write_into(stats);

@@ -329,32 +329,46 @@ unsafe fn store_rgb(
     }
 }
 
-/// Bilinear demosaic of the 8 pixels at `x`: `(green, X, Y)` (see [`RowKind`]).
-///
-/// # Safety
-/// Rows hold `x + 10` samples.
+/// Bilinear demosaic of the 8 pixels at `x` from preloaded sliding-window registers
+/// holding `row[x..x+8]` (`cur`) and `row[x+8..x+16]` (`next`, only lanes 0..2 used):
+/// returns `(green, X, Y)` (see [`RowKind`]).
 #[inline(always)]
-unsafe fn bilinear8(
-    rows: [&[u16]; 3],
-    x: usize,
+unsafe fn bilinear8_win(
+    [up0, c0, dn0]: [uint16x8_t; 3],
+    [up1, c1, dn1]: [uint16x8_t; 3],
     mask: uint16x8_t,
 ) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
-    let [up, cur, dn] = rows;
-    // SAFETY: the caller keeps `x + 10` within the rows.
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
-        let (l, c, r) = (ld(cur, x), ld(cur, x + 1), ld(cur, x + 2));
-        let (u, d) = (ld(up, x + 1), ld(dn, x + 1));
+        let (l, c, r) = (c0, vextq_u16::<1>(c0, c1), vextq_u16::<2>(c0, c1));
+        let (u_l, u, u_r) = (up0, vextq_u16::<1>(up0, up1), vextq_u16::<2>(up0, up1));
+        let (d_l, d, d_r) = (dn0, vextq_u16::<1>(dn0, dn1), vextq_u16::<2>(dn0, dn1));
         let h = vaddq_u16(l, r);
         let v = vaddq_u16(u, d);
-        let diag = vaddq_u16(
-            vaddq_u16(ld(up, x), ld(up, x + 2)),
-            vaddq_u16(ld(dn, x), ld(dn, x + 2)),
-        );
+        let diag = vaddq_u16(vaddq_u16(u_l, u_r), vaddq_u16(d_l, d_r));
         let g_cross = vrshrq_n_u16::<2>(vaddq_u16(h, v));
         let g = vbslq_u16(mask, c, g_cross);
         let xv = vbslq_u16(mask, vrhaddq_u16(l, r), c);
         let yv = vbslq_u16(mask, vrhaddq_u16(u, d), vrshrq_n_u16::<2>(diag));
         (g, xv, yv)
+    }
+}
+
+/// Bilinear demosaic of the 8 pixels at `x`: `(green, X, Y)` (see [`RowKind`]).
+///
+/// # Safety
+/// Rows hold `x + 10` samples.
+#[inline(always)]
+pub(in crate::isp) unsafe fn bilinear8_row_win(
+    [up0, c0, dn0]: [uint16x8_t; 3],
+    [up1, c1, dn1]: [uint16x8_t; 3],
+    mask: uint16x8_t,
+    x_is_red: bool,
+) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
+    unsafe {
+        let (g, xv, yv) = bilinear8_win([up0, c0, dn0], [up1, c1, dn1], mask);
+        if x_is_red { (xv, g, yv) } else { (yv, g, xv) }
     }
 }
 
@@ -368,11 +382,30 @@ pub(in crate::isp) unsafe fn demosaic_bilinear(
     kind: RowKind,
 ) -> usize {
     let mut x = 0;
-    // SAFETY: loads at `x + 2` of 8 lanes stay inside the `width + 2` rows while `x + 8 <= width`.
+    if width < 8 {
+        return 0;
+    }
+    let [up, cur, dn] = rows;
+    // SAFETY: `width >= 8` and input rows hold `width + 2` samples.
+    // Steady state issues 3 `vld1q_u16` loads per 8 pixels (1 per row) with `vextq_u16`.
     unsafe {
         let mask = green_mask(kind);
-        while x + 8 <= width {
-            let (g, xv, yv) = bilinear8(rows, x, mask);
+        let mut cur_win = [ld(up, 0), ld(cur, 0), ld(dn, 0)];
+        while x + 16 <= width {
+            let next_win = [ld(up, x + 8), ld(cur, x + 8), ld(dn, x + 8)];
+            let (g, xv, yv) = bilinear8_win(cur_win, next_win, mask);
+            store_rgb(&mut out, x, kind, g, xv, yv);
+            cur_win = next_win;
+            x += 8;
+        }
+        // Final 8-pixel block: only 2 trailing samples exist at `x + 8..x + 10`.
+        if x + 8 <= width {
+            let tail = |row: &[u16]| -> uint16x8_t {
+                let pair32 = row.as_ptr().add(x + 8).cast::<u32>().read_unaligned();
+                vreinterpretq_u16_u32(vdupq_n_u32(pair32))
+            };
+            let next_win = [tail(up), tail(cur), tail(dn)];
+            let (g, xv, yv) = bilinear8_win(cur_win, next_win, mask);
             store_rgb(&mut out, x, kind, g, xv, yv);
             x += 8;
         }

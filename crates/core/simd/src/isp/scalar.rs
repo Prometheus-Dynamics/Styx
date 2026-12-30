@@ -657,6 +657,78 @@ pub fn quad_rgb_narrow_yuv_rows(
     }
 }
 
+/// Fused full-scale bilinear demosaic + 4096-entry tone LUT + 4:2:0 YUV output for a pair of
+/// rows (`rows` are the four consecutive padded mosaic rows covering row 0 `[r0,r1,r2]` and
+/// row 1 `[r1,r2,r3]`, each holding `width + 2` samples).
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_lut_yuv420_rows(
+    rows: [&[u16]; 4],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    kind0: RowKind,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) {
+    let [r0, r1, r2, r3] = rows;
+    let kind1 = RowKind {
+        green_even: !kind0.green_even,
+        x_is_red: !kind0.x_is_red,
+    };
+    let sample_rgb = |up: &[u16], cur: &[u16], dn: &[u16], kind: RowKind, x: usize| {
+        let cc = cur[x + 1] as u32;
+        let h = cur[x] as u32 + cur[x + 2] as u32;
+        let vv = up[x + 1] as u32 + dn[x + 1] as u32;
+        let (gv, xv, yv) = if kind.is_green(x) {
+            (cc, (h + 1) >> 1, (vv + 1) >> 1)
+        } else {
+            let d = up[x] as u32 + up[x + 2] as u32 + dn[x] as u32 + dn[x + 2] as u32;
+            ((h + vv + 2) >> 2, cc, (d + 2) >> 2)
+        };
+        let (rv, bv) = if kind.x_is_red { (xv, yv) } else { (yv, xv) };
+        (
+            lut[(rv as u16).min(WORK_MAX) as usize],
+            lut[(gv as u16).min(WORK_MAX) as usize],
+            lut[(bv as u16).min(WORK_MAX) as usize],
+        )
+    };
+    for pair in 0..width / 2 {
+        let mut rs = 0i32;
+        let mut gs = 0i32;
+        let mut bs = 0i32;
+        for k in 0..2 {
+            let x = 2 * pair + k;
+            let (ra, ga, ba) = sample_rgb(r0, r1, r2, kind0, x);
+            let s0 = c.y[0] as u32 * ra as u32
+                + c.y[1] as u32 * ga as u32
+                + c.y[2] as u32 * ba as u32;
+            y0[x] = (((s0 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            let (rb, gb, bb) = sample_rgb(r1, r2, r3, kind1, x);
+            let s1 = c.y[0] as u32 * rb as u32
+                + c.y[1] as u32 * gb as u32
+                + c.y[2] as u32 * bb as u32;
+            y1[x] = (((s1 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            rs += ra as i32 + rb as i32;
+            gs += ga as i32 + gb as i32;
+            bs += ba as i32 + bb as i32;
+        }
+        let (rm, gm, bm) = ((rs + 2) >> 2, (gs + 2) >> 2, (bs + 2) >> 2);
+        let (cu, cv) = (chroma(&c.u, rm, gm, bm), chroma(&c.v, rm, gm, bm));
+        if interleaved {
+            u[2 * pair] = cu;
+            u[2 * pair + 1] = cv;
+        } else {
+            u[pair] = cu;
+            v[pair] = cv;
+        }
+    }
+}
+
 /// Fused half-scale 4:2:0 output for two quad rows with a 4096-entry tone LUT (no CCM):
 /// [`quad_rgb_row`] + [`lut_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
 #[allow(clippy::too_many_arguments)]
