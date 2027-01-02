@@ -84,6 +84,7 @@ mod be_hub;
 #[cfg(not(feature = "pisp"))]
 #[path = "be_hub_stub.rs"]
 mod be_hub;
+pub mod blitter;
 mod claims;
 pub mod cli;
 #[cfg(feature = "codec-block")]

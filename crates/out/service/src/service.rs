@@ -208,7 +208,13 @@ impl Service {
             #[cfg(feature = "gpu-isp")]
             gpu_context: std::sync::OnceLock::new(),
             #[cfg(feature = "gpu-isp")]
-            gpu_lease: Mutex::new(None),
+            gpu_lease: Mutex::new(
+                config
+                    .lemnos_socket
+                    .as_deref()
+                    .and_then(|s| LemnosGpuLease::connect(s, "styx-service-gpu-lease"))
+                    .map(|l| Arc::new(l) as Arc<dyn styx_gpu::GpuLease>),
+            ),
             control_idle_ms: AtomicU64::new(crate::control::IDLE.as_millis() as u64),
         });
         for id in &config.cameras {
@@ -276,6 +282,21 @@ impl Service {
     #[cfg(feature = "gpu-isp")]
     pub fn set_gpu_lease(&self, lease: Option<Arc<dyn styx_gpu::GpuLease>>) {
         *lock(&self.shared.gpu_lease) = lease;
+    }
+
+    /// Connects the default [`LemnosGpuLease`] to a `gpu-lease/1` device on `lemnos_socket` when
+    /// present (no-op if no socket is configured or no `gpu-lease/1` device is listed).
+    #[cfg(feature = "gpu-isp")]
+    pub fn attach_default_gpu_lease(&self) -> bool {
+        let Some(socket) = self.shared.lemnos_socket.as_deref() else {
+            return false;
+        };
+        if let Some(lease) = LemnosGpuLease::connect(socket, "styx-service-gpu-lease") {
+            self.set_gpu_lease(Some(Arc::new(lease)));
+            true
+        } else {
+            false
+        }
     }
 
     /// The control socket's path.
@@ -766,6 +787,130 @@ const READER_LIMITS: Limits = Limits {
     max_held: MAX_HELD,
     max_hold: None,
 };
+
+/// Default [`styx_gpu::GpuLease`] adapter over Lemnos's `gpu-lease/1` contract.
+///
+/// Uses the exact wire layout of `lemnos-contract-gpu-lease` (`acquire = 1`, `poll = 2`,
+/// `release = 3`) over `lemnos_client::Client::call`, so `styx-service` does not require adding a
+/// new workspace git dependency.
+#[cfg(feature = "gpu-isp")]
+pub struct LemnosGpuLease {
+    state: Mutex<LemnosGpuLeaseState>,
+    priority: u8,
+    max_hold_ms: u32,
+}
+
+#[cfg(feature = "gpu-isp")]
+struct LemnosGpuLeaseState {
+    client: styx_lemnos::Client,
+    handle: lemnos_client::Handle,
+    held_lease: Option<u32>,
+}
+
+#[cfg(feature = "gpu-isp")]
+impl fmt::Debug for LemnosGpuLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LemnosGpuLease")
+            .field("priority", &self.priority)
+            .field("max_hold_ms", &self.max_hold_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "gpu-isp")]
+impl LemnosGpuLease {
+    pub const TAG: &'static str = "gpu-lease/1";
+    const METHOD_ACQUIRE: u16 = 1;
+    const METHOD_POLL: u16 = 2;
+    const METHOD_RELEASE: u16 = 3;
+
+    /// Connects to `socket` and opens the first device advertising `gpu-lease/1`.
+    pub fn connect(socket: &Path, client_name: &str) -> Option<Self> {
+        let client = styx_lemnos::connect(socket, client_name).ok()?;
+        let entry = client.find(Self::TAG).ok()??;
+        let handle = client.open_tag(&entry.name, Self::TAG).ok()?;
+        Some(Self {
+            state: Mutex::new(LemnosGpuLeaseState {
+                client,
+                handle,
+                held_lease: None,
+            }),
+            priority: 128,
+            max_hold_ms: 50,
+        })
+    }
+
+    fn encode_acquire(shared: bool, priority: u8, wait: bool, max_hold_ms: u32) -> [u8; 7] {
+        let mut args = [0u8; 7];
+        args[0] = u8::from(shared);
+        args[1] = priority;
+        args[2] = u8::from(wait);
+        args[3..7].copy_from_slice(&max_hold_ms.to_le_bytes());
+        args
+    }
+
+    fn decode_ticket(reply: &[u8]) -> Option<(u32, bool, u16)> {
+        if reply.len() < 7 {
+            return None;
+        }
+        let lease = u32::from_le_bytes(reply[0..4].try_into().ok()?);
+        let held = reply[4] != 0;
+        let ahead = u16::from_le_bytes(reply[5..7].try_into().ok()?);
+        Some((lease, held, ahead))
+    }
+}
+
+#[cfg(feature = "gpu-isp")]
+impl styx_gpu::GpuLease for LemnosGpuLease {
+    fn acquire(&self) -> Result<(), String> {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        if st.held_lease.is_some() {
+            return Ok(());
+        }
+        let args = Self::encode_acquire(true, self.priority, true, self.max_hold_ms);
+        let mut reply = [0u8; 16];
+        let n = st
+            .client
+            .call(&mut st.handle, Self::METHOD_ACQUIRE, &args, &mut reply)
+            .map_err(|e| format!("gpu-lease acquire: {e}"))?;
+        let (lease, mut held, _ahead) =
+            Self::decode_ticket(&reply[..n]).ok_or_else(|| "gpu-lease: short ticket".to_string())?;
+        if !held {
+            let poll_args = lease.to_le_bytes();
+            let mut poll_reply = [0u8; 32];
+            for _ in 0..8 {
+                let pn = st
+                    .client
+                    .call(&mut st.handle, Self::METHOD_POLL, &poll_args, &mut poll_reply)
+                    .map_err(|e| format!("gpu-lease poll: {e}"))?;
+                if pn >= 1 && poll_reply[0] != 0 {
+                    held = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        if !held {
+            let _ = st
+                .client
+                .call(&mut st.handle, Self::METHOD_RELEASE, &lease.to_le_bytes(), &mut []);
+            return Err("gpu-lease: queued past wait budget".to_string());
+        }
+        st.held_lease = Some(lease);
+        Ok(())
+    }
+
+    fn release(&self) {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        if let Some(lease) = st.held_lease.take() {
+            let _ = st
+                .client
+                .call(&mut st.handle, Self::METHOD_RELEASE, &lease.to_le_bytes(), &mut []);
+        }
+    }
+}
 
 /// The name of the native lister's connection to the Lemnos daemon, apart from the cameras' own
 /// (`worker::CLIENT_NAME`).

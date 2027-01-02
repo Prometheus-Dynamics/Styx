@@ -10,11 +10,16 @@
 //! `camera.isp/1` layout ([`config`](crate::config)). Lemnos checks the whole list before any
 //! write reaches the block, and the driver strobes the shadow update after it.
 //!
-//! Not written here: lens shading. Lemnos's library has the lens shading registers' addresses and
-//! field masks, but no layout for the sample table or the sector sizes and gradients, so Styx
-//! does not pack them (see the crate's docs for the gap).
+//! Not written by the default `settings::params` builder (kept compatible with existing goldens);
+//! call [`Params::lens_shading`] (or `settings::params_with_lsc` / `Isp::post_settings`) to emit
+//! Lemnos's validated 634-write dual-bank lens shading tables (`lemnos_driver_k230isp::lens`).
 
+use styx_aaa::LensShading;
 use styx_lemnos::k230isp::config;
+use styx_lemnos::k230isp::lens::{
+    self, Bank, LENS_COLS, LENS_GRAD_MAX, LENS_ROWS, LENS_SAMPLE_MAX, LENS_SECT_SIZE_MAX,
+    LENS_SECTORS, LensError, LensGeometry, LensTables,
+};
 use styx_lemnos::k230isp::regs::{self as r, CC_COEFF_MASK, CT_OFFSET_MASK};
 
 /// Why a configuration cannot be laid out.
@@ -75,6 +80,92 @@ pub struct RegWrite {
     pub addr: u32,
     /// Value written.
     pub value: u32,
+}
+
+/// Lens shading gain 1.0 in U2.10 format (1024 = 1.0, max 4095 = 3.999).
+pub const LSC_ONE: f64 = 1024.0;
+
+/// Resamples a flat `gw x gh` row-major lens shading gain plane onto the ISP8000's 17x17 vertex
+/// grid in U2.10 fixed-point (`0..=4095`).
+fn resample_lsc_plane(src: &[f64], gw: usize, gh: usize) -> [[u16; LENS_COLS]; LENS_ROWS] {
+    let at = |len: usize, i: usize| -> (usize, usize, f64) {
+        let p = -0.5 + i as f64 * len as f64 / (LENS_COLS - 1) as f64;
+        let lo = p.floor();
+        let f = p - lo;
+        let lo = lo.max(0.0) as usize;
+        (
+            lo.min(len - 1),
+            (lo + 1).min(len - 1),
+            if p < 0.0 { 0.0 } else { f },
+        )
+    };
+    let mut out = [[LSC_ONE as u16; LENS_COLS]; LENS_ROWS];
+    for (row_idx, row) in out.iter_mut().enumerate() {
+        let (y0, y1, fy) = at(gh, row_idx);
+        for (col_idx, cell) in row.iter_mut().enumerate() {
+            let (x0, x1, fx) = at(gw, col_idx);
+            let v = |x: usize, y: usize| src[y * gw + x];
+            let top = v(x0, y0) * (1.0 - fx) + v(x1, y0) * fx;
+            let bottom = v(x0, y1) * (1.0 - fx) + v(x1, y1) * fx;
+            let gain = top * (1.0 - fy) + bottom * fy;
+            *cell = (gain * LSC_ONE)
+                .round()
+                .clamp(0.0, f64::from(LENS_SAMPLE_MAX)) as u16;
+        }
+    }
+    out
+}
+
+/// Builds the ISP8000's 8-sector sizes and gradients covering a `width x height` frame (split
+/// evenly across the 8 sectors on each axis; each size clamped to `1..=1023`).
+fn lsc_geometry(width: u32, height: u32) -> LensGeometry {
+    let split = |len: u32| -> ([u16; LENS_SECTORS], [u16; LENS_SECTORS]) {
+        // ISP8000 sector sizes cover Bayer half-resolution quads.
+        let half = (len / 2).max(LENS_SECTORS as u32);
+        let sizes: [u16; LENS_SECTORS] = core::array::from_fn(|i| {
+            let span = (half * (i as u32 + 1)) / LENS_SECTORS as u32
+                - (half * i as u32) / LENS_SECTORS as u32;
+            span.clamp(1, u32::from(LENS_SECT_SIZE_MAX)) as u16
+        });
+        let grads = sizes.map(|s| {
+            ((32768u32 + u32::from(s) / 2) / u32::from(s.max(1))).min(u32::from(LENS_GRAD_MAX))
+                as u16
+        });
+        (sizes, grads)
+    };
+    let (x_size, x_grad) = split(width);
+    let (y_size, y_grad) = split(height);
+    LensGeometry {
+        x_size,
+        y_size,
+        x_grad,
+        y_grad,
+    }
+}
+
+/// Converts a [`LensShading`] table into Lemnos's validated 634-write dual-bank sequence
+/// (`lemnos_driver_k230isp::lens::lens_shading_writes`), resampling each plane to 17x17 U2.10.
+/// Returns `None` if `ls` has empty or mismatched plane dimensions.
+pub fn build_lens_shading_writes(
+    ls: &LensShading,
+    width: u32,
+    height: u32,
+    bank: Bank,
+    enable: bool,
+) -> Result<Option<[(u32, u32); lens::LENS_WRITES]>, LensError> {
+    let (gw, gh) = (ls.width as usize, ls.height as usize);
+    let Some(n) = gw.checked_mul(gh) else {
+        return Ok(None);
+    };
+    if gw == 0 || gh == 0 || ls.r.len() != n || ls.g.len() != n || ls.b.len() != n {
+        return Ok(None);
+    }
+    let r = resample_lsc_plane(&ls.r, gw, gh);
+    let g = resample_lsc_plane(&ls.g, gw, gh);
+    let b = resample_lsc_plane(&ls.b, gw, gh);
+    let tables = LensTables { r, gr: g, gb: g, b };
+    let geom = lsc_geometry(width, height);
+    lens::lens_shading_writes(&tables, &geom, bank, enable).map(Some)
 }
 
 /// One frame's register writes.
@@ -223,6 +314,24 @@ impl Params {
             prev = y;
         }
         self.ctrl |= r::CTRL_GAMMA_OUT_ENABLE;
+        self
+    }
+
+    /// Appends the validated 634-write dual-bank lens shading sequence for `ls` into `bank`.
+    /// Tables with empty or mismatched dimensions are silently skipped.
+    #[must_use]
+    pub fn lens_shading(
+        mut self,
+        ls: &LensShading,
+        width: u32,
+        height: u32,
+        bank: Bank,
+        enable: bool,
+    ) -> Self {
+        if let Ok(Some(writes)) = build_lens_shading_writes(ls, width, height, bank, enable) {
+            self.writes
+                .extend(writes.into_iter().map(|(addr, value)| RegWrite { addr, value }));
+        }
         self
     }
 

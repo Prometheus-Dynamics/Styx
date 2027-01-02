@@ -442,6 +442,10 @@ pub enum IspMode {
     Auto,
     /// The PiSP back end or nothing.
     Pisp,
+    /// Rockchip inline hardware ISP (`styx-rkisp`, feature `rkisp`).
+    Rkisp,
+    /// Canaan K230 inline hardware ISP8000 (`styx-k230`, feature `k230`).
+    K230,
     /// The Vulkan compute ISP (`styx-gpu`, feature `gpu-isp`), falling back automatically to the
     /// NEON soft ISP if unavailable at runtime or disabled in this build.
     Gpu,
@@ -455,6 +459,8 @@ impl IspMode {
             Self::None => "none",
             Self::Auto => "auto",
             Self::Pisp => "pisp",
+            Self::Rkisp => "rkisp",
+            Self::K230 => "k230",
             Self::Gpu => "gpu",
             Self::Soft => "soft",
         }
@@ -1668,6 +1674,17 @@ mod tests {
             gpu.camera["a"].isp_plan().expect("valid").expect("plan").mode,
             IspMode::Gpu
         );
+        for (raw, want) in [("rkisp", IspMode::Rkisp), ("k230", IspMode::K230)] {
+            let parsed = Config::parse(&format!(
+                "socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"{raw}\"\n"
+            ))
+            .expect("inline isp mode parses");
+            assert_eq!(
+                parsed.camera["a"].isp_plan().expect("valid").expect("plan").mode,
+                want
+            );
+            assert_eq!(want.name(), raw);
+        }
         assert!(Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"bogus\"\n").is_err());
 
         // Aspect-preserving isp_second forms: `<fmt>:half` and `<fmt>:<W>x0`.

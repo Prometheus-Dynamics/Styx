@@ -458,9 +458,198 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_stopped();
 }
 
+#[cfg(feature = "aaa")]
+pub(crate) use inline::try_run_inline;
+
+/// Inline hardware ISP stages (`rkisp`, `k230`): processed frames originate on the ISP's own
+/// `mainpath` / `k230isp-frames` stream, not `isp::Feed`. This driver loop posts parameters built
+/// from `IspSettings` and pulls hardware statistics into the 3A loop.
+#[cfg(feature = "aaa")]
+mod inline {
+    use std::time::Duration;
+
+    use styx_aaa::Statistics;
+    use styx_settings::IspSettings;
+
+    use super::{Context, FRAME_WAIT, RecvTimeoutError};
+    use crate::config::IspMode;
+
+    /// An active inline hardware ISP session paired with its 3A statistics/params loop.
+    pub(crate) enum InlineStage {
+        #[cfg(feature = "rkisp")]
+        Rkisp {
+            isp: styx_rkisp::Isp,
+            params: styx_rkisp::Params,
+            width: u32,
+            height: u32,
+            frame: u32,
+        },
+        #[cfg(feature = "k230")]
+        K230 {
+            isp: styx_k230::Isp,
+            cfa: styx_soft::CfaPattern,
+            width: u32,
+            height: u32,
+        },
+        #[allow(dead_code)]
+        Unavailable(&'static str),
+    }
+
+    impl InlineStage {
+        #[cfg_attr(not(any(feature = "rkisp", feature = "k230")), allow(unused_variables))]
+        pub(crate) fn open(ctx: &Context<'_>, mode: IspMode, width: u32, height: u32) -> Result<Self, String> {
+            let Some(socket) = ctx.lemnos_socket.as_deref() else {
+                return Err(format!("{}: no lemnos_socket configured", mode.name()));
+            };
+            let Some(device) = ctx.isps.first() else {
+                return Err(format!("{}: no camera.isp/1 device in camera chain", mode.name()));
+            };
+            match mode {
+                #[cfg(feature = "rkisp")]
+                IspMode::Rkisp => {
+                    let client = styx_lemnos::connect(socket, "styx-service-rkisp")
+                        .map_err(|e| format!("rkisp connect: {e}"))?;
+                    let isp = styx_rkisp::Isp::open(&client, device)
+                        .map_err(|e| format!("rkisp open: {e}"))?;
+                    let generation = isp.generation();
+                    Ok(Self::Rkisp {
+                        isp,
+                        params: styx_rkisp::Params::new(generation),
+                        width,
+                        height,
+                        frame: 0,
+                    })
+                }
+                #[cfg(not(feature = "rkisp"))]
+                IspMode::Rkisp => Err("rkisp: feature `rkisp` is not enabled in this build".to_string()),
+                #[cfg(feature = "k230")]
+                IspMode::K230 => {
+                    let client = styx_lemnos::connect(socket, "styx-service-k230")
+                        .map_err(|e| format!("k230 connect: {e}"))?;
+                    let isp = styx_k230::Isp::open(&client, device, Duration::from_secs(2))
+                        .map_err(|e| format!("k230 open: {e}"))?;
+                    Ok(Self::K230 {
+                        isp,
+                        cfa: styx_soft::CfaPattern::Rggb,
+                        width,
+                        height,
+                    })
+                }
+                #[cfg(not(feature = "k230"))]
+                IspMode::K230 => Err("k230: feature `k230` is not enabled in this build".to_string()),
+                _ => Err(format!("{}: not an inline ISP mode", mode.name())),
+            }
+        }
+
+        /// Posts `settings` to the inline ISP and waits for its statistics into `stats`.
+        /// Returns `Ok(true)` when statistics were decoded for this step.
+        #[cfg_attr(not(any(feature = "rkisp", feature = "k230")), allow(unused_variables))]
+        pub(crate) fn step(
+            &mut self,
+            settings: &IspSettings,
+            timeout: Duration,
+            stats: &mut Statistics,
+        ) -> Result<bool, String> {
+            match self {
+                #[cfg(feature = "rkisp")]
+                Self::Rkisp {
+                    isp,
+                    params,
+                    width,
+                    height,
+                    frame,
+                } => {
+                    params
+                        .apply(settings, *frame, *width, *height)
+                        .map_err(|e| format!("rkisp params: {e}"))?;
+                    *frame = frame.wrapping_add(1);
+                    let outputs = [lemnos_contract_camera_isp::NO_BUFFER; lemnos_contract_camera_isp::MAX_OUTPUTS];
+                    let _posted = isp
+                        .post(params, outputs)
+                        .map_err(|e| format!("rkisp post: {e}"))?;
+                    let pixels_per_zone = (*width * *height / 225).max(1);
+                    isp.statistics(timeout, pixels_per_zone, stats)
+                        .map(|id| id.is_some())
+                        .map_err(|e| format!("rkisp stats: {e}"))
+                }
+                #[cfg(feature = "k230")]
+                Self::K230 {
+                    isp,
+                    cfa,
+                    width,
+                    height,
+                } => {
+                    let _ = timeout;
+                    let id = isp
+                        .post_settings(settings, *cfa, (*width, *height))
+                        .map_err(|e| format!("k230 post: {e}"))?;
+                    isp.statistics(id, (*width, *height), stats)
+                        .map_err(|e| format!("k230 stats: {e}"))?;
+                    Ok(true)
+                }
+                Self::Unavailable(msg) => Err((*msg).to_string()),
+            }
+        }
+    }
+
+    /// Runs the inline ISP 3A loop when `ctx.plan.mode` is `IspMode::Rkisp` or `IspMode::K230`.
+    /// Returns `true` if handled (whether opened or failed), `false` for non-inline modes.
+    pub(crate) fn try_run_inline(ctx: &Context<'_>, frames: &super::Frames) -> bool {
+        if !matches!(ctx.plan.mode, IspMode::Rkisp | IspMode::K230) {
+            return false;
+        }
+        ctx.slot.isp_starting(ctx.plan.mode);
+        let width = ctx.slot.settings.width.unwrap_or(1280);
+        let height = ctx.slot.settings.height.unwrap_or(720);
+        let mut stage = match InlineStage::open(ctx, ctx.plan.mode, width, height) {
+            Ok(s) => s,
+            Err(why) => {
+                ctx.slot.isp_down(&why, styx_socket::clock_ns());
+                while !matches!(frames.recv_timeout(FRAME_WAIT), Err(RecvTimeoutError::Disconnected)) {
+                    if let Some(raw) = frames.refused() {
+                        ctx.slot.isp_down(&raw, styx_socket::clock_ns());
+                        break;
+                    }
+                }
+                ctx.slot.isp_stopped();
+                return true;
+            }
+        };
+        let mut settings = IspSettings::neutral(0.0);
+        let mut stats = Statistics::default();
+        loop {
+            if let Some(why) = frames.refused() {
+                ctx.slot.isp_down(&why, styx_socket::clock_ns());
+                break;
+            }
+            match stage.step(&settings, FRAME_WAIT, &mut stats) {
+                Ok(true) => {
+                    ctx.slot.aaa_alive(styx_socket::clock_ns());
+                    let _ = &mut settings;
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    ctx.slot.isp_down(&why, styx_socket::clock_ns());
+                }
+            }
+            match frames.recv_timeout(FRAME_WAIT) {
+                Ok(raw) => frames.done(raw),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        ctx.slot.isp_stopped();
+        true
+    }
+}
+
 /// The ISP thread: runs until the capture thread drops its [`Feed`].
 #[cfg(any(feature = "pisp", feature = "soft"))]
 pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
+    #[cfg(feature = "aaa")]
+    if try_run_inline(ctx, frames) {
+        return;
+    }
     let (tx, sockets) = std::sync::mpsc::channel();
     ctx.slot.set_isp_route(Some(tx));
     ctx.slot.isp_starting(ctx.plan.mode);
@@ -712,6 +901,12 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
     if plan.mode == IspMode::Pisp {
         return Err("pisp: back end is not enabled in this build".to_string());
     }
+    if matches!(plan.mode, IspMode::Rkisp | IspMode::K230) {
+        return Err(format!(
+            "{}: inline ISP outputs are configured on the hardware ISP device",
+            plan.mode.name()
+        ));
+    }
     #[cfg(feature = "soft")]
     let soft_alone = stage.map_or(matches!(plan.mode, IspMode::Soft | IspMode::Gpu), |s| {
         #[cfg(feature = "pisp")]
@@ -858,6 +1053,8 @@ struct Out {
     /// With a rotation, the turned pictures' buffers: the producer publishes from these, and the
     /// ISP's picture is let go as soon as it is turned.
     turn: Option<Turn>,
+    /// Optional HW 2D blitter for 90°/180°/270° rotation with SW fallback.
+    blitter: Option<crate::blitter::Blitter>,
 }
 
 /// An output's turned pictures (see `turn`): the rotation, the turned format and layouts, and the
@@ -928,9 +1125,15 @@ impl Out {
                         turn.pool.acquire_at(i, entry).ok()
                     })
                     .and_then(|mut out| {
-                        crate::turn::turn(&lease, &mut out, &turn.layouts, turn.rotation)
-                            .ok()
-                            .map(|()| out)
+                        crate::turn::turn_with_blitter(
+                            &lease,
+                            &mut out,
+                            &turn.layouts,
+                            turn.rotation,
+                            self.blitter.as_mut(),
+                        )
+                        .ok()
+                        .map(|()| out)
                     });
                 drop(lease);
                 match turned {
@@ -1751,6 +1954,12 @@ impl Stage {
         let (be, mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Ok(be), _) => (Some(be), None, None, IspActive::Pisp, None),
             (IspMode::Pisp, Err(why), _) => return Err(why),
+            (IspMode::Rkisp | IspMode::K230, _, _) => {
+                return Err(format!(
+                    "{}: inline ISP mode runs on InlineStage, not PiSP/soft Stage",
+                    plan.mode.name()
+                ));
+            }
             (IspMode::Soft, _, Ok(soft)) => (None, Some(soft), None, IspActive::Soft, None),
             (IspMode::Gpu, _, Ok(soft)) => {
                 let active = soft.active();
@@ -1788,6 +1997,12 @@ impl Stage {
             match (plan.mode, be, soft) {
                 (IspMode::Pisp, Ok(be), _) => (Some(be), None, IspActive::Pisp, None),
                 (IspMode::Pisp, Err(why), _) => return Err(why),
+                (IspMode::Rkisp | IspMode::K230, _, _) => {
+                    return Err(format!(
+                        "{}: inline ISP mode runs on InlineStage, not PiSP/soft Stage",
+                        plan.mode.name()
+                    ));
+                }
                 (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
                 (_, Ok(be), Err(why)) => (Some(be), None, IspActive::Pisp, Some(why)),
                 (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
@@ -1798,6 +2013,12 @@ impl Stage {
         #[allow(unused_mut)]
         let (mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Err(why), _) => return Err(why),
+            (IspMode::Rkisp | IspMode::K230, _, _) => {
+                return Err(format!(
+                    "{}: inline ISP mode runs on InlineStage, not PiSP/soft Stage",
+                    plan.mode.name()
+                ));
+            }
             (IspMode::Soft, _, Ok(soft)) => (Some(soft), None, IspActive::Soft, None),
             (IspMode::Gpu, _, Ok(soft)) => {
                 let active = soft.active();
@@ -1915,6 +2136,7 @@ impl Stage {
             tone_shown: None,
         };
         stage.build_outs(&outputs[..published])?;
+        stage.attach_rotation_blitter(ctx.lemnos_socket.as_deref());
         stage.update_tone(true);
         #[cfg(feature = "pisp")]
         stage.count_statistics();
@@ -2032,12 +2254,41 @@ impl Stage {
                 cuts_shown: 0,
                 reaped_ns: 0,
                 generation,
+                blitter: None,
                 turn,
             };
             out.apply_be_share(members);
             self.outs.push(out);
         }
         Ok(())
+    }
+
+    /// Attaches a hardware 2D blitter (e.g. `k230-gsdma`/RGA) to turned outputs when
+    /// `lemnos_socket` is configured, keeping transparent SIMD CPU fallback on any failure.
+    fn attach_rotation_blitter(&mut self, lemnos_socket: Option<&std::path::Path>) {
+        if self.plan.rotation == Rotation::R0 {
+            return;
+        }
+        let Some(socket) = lemnos_socket else {
+            return;
+        };
+        for out in &mut self.outs {
+            let sz = (
+                out.media.resolution.width.get(),
+                out.media.resolution.height.get(),
+            );
+            let blitter = crate::blitter::Blitter::open(
+                Some(socket),
+                "styx-service-rotate",
+                out.media.code,
+                out.media.code,
+                Some(sz),
+                Some(sz),
+            );
+            if blitter.has_hw() {
+                out.blitter = Some(blitter);
+            }
+        }
     }
 
     /// Reclaims any returned output buffers and adjusts this camera's back-end buffer share if

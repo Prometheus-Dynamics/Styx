@@ -94,8 +94,9 @@ struct Flight<M> {
     identity: u64,
     config: usize,
     /// The input buffer: written for a copied job, held unwritten for a lent one (the copy's,
-    /// should the lend be refused).
-    input: usize,
+    /// should the lend be refused). `None` when the ISP is lend-only (no `"input"` stream declared)
+    /// and the frame was lent directly from the upstream pool.
+    input: Option<usize>,
     outputs: [usize; 2],
     done: [Option<FrameLease<()>>; 2],
     timestamp_ns: u64,
@@ -109,7 +110,8 @@ struct Flight<M> {
 pub struct LiveIsp<M = ()> {
     isp: lemnos_core::Bound<dyn CameraIsp, lemnos_client::RemoteCaller>,
     config: JobStream<()>,
-    input: JobStream<()>,
+    /// `None` when the ISP is lend-only (`lend = "output0"`, no `"input"` stream declared).
+    input: Option<JobStream<()>>,
     outputs: [JobStream<()>; 2],
     input_layouts: Layouts,
     output_media: [MediaFormat; 2],
@@ -171,7 +173,7 @@ impl<M> std::fmt::Debug for LiveIsp<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveIsp")
             .field("config", &self.config.name())
-            .field("input", &self.input.name())
+            .field("input", &self.input.as_ref().map(JobStream::name))
             .field("in_flight", &self.flights.len())
             .field("input_copies", &self.input_copies)
             .field("lent", &self.lent)
@@ -256,8 +258,16 @@ impl<M> LiveIsp<M> {
         }
         let output_layouts = [layouts[0].expect("set"), layouts[1].expect("set")];
 
+        let info = isp.info().map_err(|e| setup(format!("info: {e:?}")))?;
+        let input_lend = info.input_lend;
+        let lent_sources = if input_lend {
+            info.lent_sources.max(1).min(MAX_LENT_SOURCES as u8)
+        } else {
+            0
+        };
+
         let config_name = stream_name(|b| isp.config_stream(b))?;
-        let input_name = stream_name(|b| isp.input_stream(b))?;
+        let input_name = optional_input_stream_name(input_lend, |b| isp.input_stream(b))?;
         let out_names = [
             stream_name(|b| isp.output_stream(OUTPUTS[0], b))?,
             stream_name(|b| isp.output_stream(OUTPUTS[1], b))?,
@@ -278,13 +288,20 @@ impl<M> LiveIsp<M> {
             )));
         }
         let input_bytes = image_bytes(&input)?;
-        let input_stream = open_stream(client, device, &input_name, "input")?;
-        if input_stream.buffer_bytes() < input_bytes as usize {
-            return Err(setup(format!(
-                "input stream: buffers of {} bytes, a frame takes {input_bytes}",
-                input_stream.buffer_bytes()
-            )));
-        }
+        let (input_stream, input_buffers) = match input_name {
+            Some(name) => {
+                let s = open_stream(client, device, &name, "input")?;
+                if s.buffer_bytes() < input_bytes as usize {
+                    return Err(setup(format!(
+                        "input stream: buffers of {} bytes, a frame takes {input_bytes}",
+                        s.buffer_bytes()
+                    )));
+                }
+                let n = s.buffers();
+                (Some(s), n)
+            }
+            None => (None, 0),
+        };
         let [n0, n1] = &out_names;
         let outputs = [
             open_stream(client, device, n0, "output0")?,
@@ -295,7 +312,6 @@ impl<M> LiveIsp<M> {
                 return Err(setup(format!("output {k} stream: buffers too small")));
             }
         }
-        let input_buffers = input_stream.buffers();
         let out_buffers = [outputs[0].buffers(), outputs[1].buffers()];
 
         if let Some(tdn) = geometry.tdn {
@@ -306,13 +322,6 @@ impl<M> LiveIsp<M> {
             pisp.enable_temporal_denoise(compressed)
                 .map_err(|e| setup(format!("enable_temporal_denoise: {e:?}")))?;
         }
-        let info = isp.info().map_err(|e| setup(format!("info: {e:?}")))?;
-        let input_lend = info.input_lend;
-        let lent_sources = if input_lend {
-            info.lent_sources.max(1).min(MAX_LENT_SOURCES as u8)
-        } else {
-            0
-        };
         isp.start().map_err(|e| setup(format!("start: {e:?}")))?;
         let config_layouts = Layouts::new(&[PlaneLayout::new(
             0,
@@ -489,10 +498,12 @@ impl<M> LiveIsp<M> {
         }
         let builder = BackEndBuilder::new(geometry)?;
         let input_bytes = image_bytes(&geometry.input)?;
-        if self.input.buffer_bytes() < input_bytes as usize {
+        if let Some(input) = self.input.as_ref()
+            && input.buffer_bytes() < input_bytes as usize
+        {
             return Err(setup(format!(
                 "input stream: buffers of {} bytes, a frame takes {input_bytes}",
-                self.input.buffer_bytes()
+                input.buffer_bytes()
             )));
         }
         let mut out_layouts = [None, None];
@@ -724,7 +735,7 @@ impl<M> LiveIsp<M> {
     /// streams. A job-driven stream never replaces an unread result, so this stays 0.
     pub fn skipped(&self) -> u64 {
         self.config.skipped()
-            + self.input.skipped()
+            + self.input.as_ref().map_or(0, JobStream::skipped)
             + self.outputs.iter().map(JobStream::skipped).sum::<u64>()
     }
 
@@ -794,10 +805,33 @@ impl<M> LiveIsp<M> {
         let Some(fallback_config) = (0..CONFIG_BUFFERS).find(|&c| !cfg_busy[c]) else {
             return Err(starve(self, "both config buffers are in flight"));
         };
-        let Some(input) = (0..self.input_busy.len())
-            .find(|&i| !self.input_busy[i] && self.input.pool().is_free(i))
-        else {
-            return Err(starve(self, "no free input buffer"));
+        let lent_source = (self.lent_sources > 0)
+            .then(|| {
+                self.upstreams[..usize::from(self.lent_sources)]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(src, pool)| {
+                        pool.as_ref()
+                            .is_some_and(|upstream| raw.is_of(upstream))
+                            .then_some(src as u8)
+                    })
+            })
+            .flatten();
+        let lend = lent_source.is_some();
+        let input = if let Some(input_stream) = self.input.as_ref() {
+            let Some(idx) = (0..self.input_busy.len())
+                .find(|&i| !self.input_busy[i] && input_stream.pool().is_free(i))
+            else {
+                return Err(starve(self, "no free input buffer"));
+            };
+            Some(idx)
+        } else if lend {
+            None
+        } else {
+            return Err(starve(
+                self,
+                "lend-only ISP has no input stream for copy fallback",
+            ));
         };
         let mut outputs = [0usize; 2];
         for (k, slot) in outputs.iter_mut().enumerate() {
@@ -826,22 +860,10 @@ impl<M> LiveIsp<M> {
             self.config_writes += 1;
         }
         self.last_config = config;
-        let lent_source = (self.lent_sources > 0)
-            .then(|| {
-                self.upstreams[..usize::from(self.lent_sources)]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(src, pool)| {
-                        pool.as_ref()
-                            .is_some_and(|upstream| raw.is_of(upstream))
-                            .then_some(src as u8)
-                    })
-            })
-            .flatten();
-        let lend = lent_source.is_some();
         if !lend {
             // The raw frame, copied into the input buffer: the one copy the sequence needs.
-            self.copy_input(input, identity, raw, external_stats)?;
+            let idx = input.expect("non-lent post verified input buffer exists");
+            self.copy_input(idx, identity, raw, external_stats)?;
         }
         let lent_input = lent_source.map(|source| (source, raw.buffer_index() as u32));
         let posted = self.post_job(identity, config, input, outputs, lent_input)?;
@@ -851,7 +873,9 @@ impl<M> LiveIsp<M> {
             self.posts_refused += 1;
             return Err(PispError::Busy("the job ring is full"));
         }
-        self.input_busy[input] = true;
+        if let Some(idx) = input {
+            self.input_busy[idx] = true;
+        }
         for (k, &j) in outputs.iter().enumerate() {
             self.output_busy[k][j] = true;
         }
@@ -878,14 +902,18 @@ impl<M> LiveIsp<M> {
         &mut self,
         identity: u64,
         config: usize,
-        input: usize,
+        input: Option<usize>,
         outputs: [usize; 2],
         lent_input: Option<(u8, u32)>,
     ) -> Result<bool, PispError> {
         let base = back_end_job(
             identity,
             config as u32,
-            lent_input.is_none().then_some(input as u32),
+            if lent_input.is_none() {
+                input.map(|i| i as u32)
+            } else {
+                None
+            },
             [Some(outputs[0] as u32), Some(outputs[1] as u32), None, None],
         );
         let job = match lent_input {
@@ -924,7 +952,7 @@ impl<M> LiveIsp<M> {
                 "output 0: job {identity} ended ({reason}) and no job in flight has that identity"
             )));
         };
-        if self.flights[at].lent.is_some() {
+        if self.flights[at].lent.is_some() && self.flights[at].input.is_some() {
             self.lend_fallbacks += 1;
             self.flights[at].copy_owed = true;
             self.post_owed_copies()?;
@@ -933,13 +961,12 @@ impl<M> LiveIsp<M> {
         let flight = self.flights.swap_remove(at);
         // The raw frame as the pass left it in the input buffer, held by the lease so no job
         // names the buffer until the caller drops it.
-        let input = match self.input_media {
-            Some(media) => {
-                let entry =
-                    FrameEntry::new(identity, flight.timestamp_ns, media, self.input_layouts);
-                self.input.pool().acquire_at(flight.input, entry).ok()
+        let input = match (self.input.as_ref(), flight.input, self.input_media) {
+            (Some(input_stream), Some(idx), Some(media)) => {
+                let entry = FrameEntry::new(identity, flight.timestamp_ns, media, self.input_layouts);
+                input_stream.pool().acquire_at(idx, entry).ok()
             }
-            None => None,
+            _ => None,
         };
         // A refused job did not write its temporal average, so the next job must reset TDN
         // instead of reading an uninitialised or stale average.
@@ -962,14 +989,17 @@ impl<M> LiveIsp<M> {
             }
             let (identity, config, input, outputs) = {
                 let f = &self.flights[at];
-                (f.identity, f.config, f.input, f.outputs)
+                let Some(input) = f.input else {
+                    continue;
+                };
+                (f.identity, f.config, input, f.outputs)
             };
             let raw = self.flights[at]
                 .lent
                 .take()
                 .expect("an owed copy keeps its lease");
             self.copy_input(input, identity, &raw, None)?;
-            if !self.post_job(identity, config, input, outputs, None)? {
+            if !self.post_job(identity, config, Some(input), outputs, None)? {
                 // The ring is full: kept owed, with the frame, for the next look.
                 self.flights[at].lent = Some(raw);
                 return Ok(());
@@ -981,7 +1011,9 @@ impl<M> LiveIsp<M> {
 
     /// Frees the buffers a flight held: its input and the outputs it did not complete.
     fn free(&mut self, flight: &Flight<M>) {
-        self.input_busy[flight.input] = false;
+        if let Some(idx) = flight.input {
+            self.input_busy[idx] = false;
+        }
         for k in 0..2 {
             if flight.done[k].is_none() {
                 self.output_busy[k][flight.outputs[k]] = false;
@@ -1133,7 +1165,7 @@ impl<M> LiveIsp<M> {
             .iter()
             .map(|f| {
                 format!(
-                    "job {} (config {}, input {}, outputs {:?}, completed {:?})",
+                    "job {} (config {}, input {:?}, outputs {:?}, completed {:?})",
                     f.identity,
                     f.config,
                     f.input,
@@ -1171,7 +1203,9 @@ impl<M> LiveIsp<M> {
             .iter()
             .position(|f| f.done.iter().all(Option::is_some))?;
         let flight = self.flights.swap_remove(at);
-        self.input_busy[flight.input] = false;
+        if let Some(idx) = flight.input {
+            self.input_busy[idx] = false;
+        }
         let [d0, d1] = flight.done;
         Some(LiveJob {
             identity: flight.identity,
@@ -1243,10 +1277,13 @@ impl<M> LiveIsp<M> {
         raw: &FrameLease<M>,
         external_stats: Option<Option<&mut BayerStats>>,
     ) -> Result<(), PispError> {
+        let input_stream = self
+            .input
+            .as_ref()
+            .ok_or_else(|| setup("copy_input called on lend-only ISP".to_string()))?;
         if let (Some(form), Some(media)) = (self.form, self.input_media) {
             let entry = FrameEntry::new(identity, raw.timestamp_ns(), media, self.input_layouts);
-            let mut dst = self
-                .input
+            let mut dst = input_stream
                 .pool()
                 .acquire_at(input, entry)
                 .map_err(|e| setup(format!("input buffer {input}: {e}")))?;
@@ -1273,8 +1310,7 @@ impl<M> LiveIsp<M> {
             *raw.format(),
             self.input_layouts,
         );
-        let mut dst = self
-            .input
+        let mut dst = input_stream
             .pool()
             .acquire_at(input, entry)
             .map_err(|e| setup(format!("input buffer {input}: {e}")))?;
@@ -1315,6 +1351,23 @@ fn stream_name<E: std::fmt::Debug>(
     std::str::from_utf8(&name[..len])
         .map(str::to_owned)
         .map_err(|_| setup("stream name is not UTF-8".to_string()))
+}
+
+/// Resolves the optional `"input"` stream name. When `input_lend` is true (`lend = "output0"`),
+/// `Status::NOT_FOUND` or `Status::NOT_SUPPORTED` returns `Ok(None)` so lend-only pipelines run
+/// without a copy-fallback `"input"` stream.
+fn optional_input_stream_name(
+    input_lend: bool,
+    mut ask: impl FnMut(&mut [u8]) -> Result<usize, Status>,
+) -> Result<Option<String>, PispError> {
+    let mut name = [0u8; MAX_STREAM_NAME];
+    match ask(&mut name) {
+        Ok(len) => std::str::from_utf8(&name[..len])
+            .map(|s| Some(s.to_owned()))
+            .map_err(|_| setup("stream name is not UTF-8".to_string())),
+        Err(Status::NOT_FOUND | Status::NOT_SUPPORTED) if input_lend => Ok(None),
+        Err(e) => Err(setup(format!("stream name: {e:?}"))),
+    }
 }
 
 /// Opens `name` writable on `device`, as a job stream.
@@ -1510,6 +1563,101 @@ mod tests {
 
         // Clean up remaining flight before stopping.
         let _ = live.wait().expect("flight 1 wait");
+        live.stop().expect("stop");
+        drop(client);
+        drop(sim);
+    }
+
+    #[test]
+    fn optional_input_stream_allows_missing_input_when_lend_is_enabled() {
+        assert_eq!(
+            optional_input_stream_name(true, |_| Err(Status::NOT_FOUND)).expect("not found ok"),
+            None
+        );
+        assert_eq!(
+            optional_input_stream_name(true, |_| Err(Status::NOT_SUPPORTED))
+                .expect("not supported ok"),
+            None
+        );
+        assert!(optional_input_stream_name(false, |_| Err(Status::NOT_FOUND)).is_err());
+        assert!(optional_input_stream_name(false, |_| Err(Status::NOT_SUPPORTED)).is_err());
+        assert!(optional_input_stream_name(true, |_| Err(Status::BUSY)).is_err());
+        assert_eq!(
+            optional_input_stream_name(true, |buf| {
+                let s = b"input";
+                buf[..s.len()].copy_from_slice(s);
+                Ok(s.len())
+            })
+            .expect("present input ok"),
+            Some("input".to_string())
+        );
+    }
+
+    #[test]
+    fn lend_only_live_isp_refuses_non_lent_frame_without_copy_stream() {
+        let (w, h) = (320u32, 240u32);
+        let mut input = ImageFormatConfig {
+            width: w as u16,
+            height: h as u16,
+            format: formats::BAYER16,
+            stride: 0,
+            stride2: 0,
+        };
+        compute_stride_align(&mut input, 16);
+        let output = |code, ow, oh, color| Output {
+            media: MediaFormat::new(
+                code,
+                Resolution::new(ow, oh).expect("non-empty"),
+                color,
+                ColorRange::Full,
+            ),
+            stride_align: 16,
+        };
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Rggb,
+            outputs: [
+                output(FourCc::NV12, w, h, ColorSpace::Bt601),
+                output(FourCc::RGB3, w / 2, h / 2, ColorSpace::Srgb),
+            ],
+            tdn: None,
+            slice_at: None,
+        };
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .pisp()
+            .start()
+            .expect("start simulated PiSP");
+        let client = Client::connect(sim.socket(), "styx-pisp-lend-only-test").expect("connect");
+        let device = client
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|d| d.name == "cam0-isp")
+            .expect("cam0-isp");
+        let mut live =
+            LiveIsp::open(&client, &device, &geometry, Duration::from_secs(2)).expect("open");
+        // Simulate a lend-only ISP where `input_stream()` was absent (`lend = "output0"`).
+        live.input = None;
+        live.input_busy.clear();
+        live.input_lend = true;
+        live.lent_sources = 1;
+
+        let raw_len = input.stride as usize * h as usize;
+        let pool: FramePool<()> = FramePool::host(1, BufferSize::new(raw_len, 0)).expect("pool");
+        let raw_fmt =
+            MediaFormat::with_defaults(FourCc::RG16, Resolution::new(w, h).expect("non-empty"));
+        let raw_layouts = packed_layouts(FourCc::RG16, w, h, Some(16), None).expect("layouts");
+        let raw = pool
+            .acquire(FrameEntry::new(1, 1_000, raw_fmt, raw_layouts))
+            .expect("raw");
+        let settings = IspSettings::neutral(0.0);
+        let err = live
+            .post(1, &settings, 0.01, &raw)
+            .expect_err("non-lent frame must be refused without copy input stream");
+        assert!(matches!(err, PispError::Busy(_)), "got {err:?}");
+        assert_eq!(live.skipped(), 0);
         live.stop().expect("stop");
         drop(client);
         drop(sim);

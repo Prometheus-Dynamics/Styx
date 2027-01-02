@@ -210,6 +210,50 @@ impl Downscale {
         }
     }
 
+    /// `input` scaled using an optional external hardware blitter hook (`try_blit(src, dw, dh,
+    /// dst_y, dst_u, dst_v) -> bool`) before falling back to the standalone SIMD box downscale.
+    /// Keeps `styx-preview` free of `styx-scale` / Lemnos dependencies.
+    #[allow(dead_code)]
+    pub(crate) fn apply_with_blitter<'a>(
+        &'a mut self,
+        input: &PlanarInput<'_>,
+        mut try_blit: impl FnMut(&PlanarInput<'_>, usize, usize, &mut [u8], &mut [u8], &mut [u8]) -> bool,
+    ) -> Option<PlanarInput<'a>> {
+        let (sw, sh) = dims(input);
+        let (dw, dh) = target((sw, sh), self.max);
+        if (dw, dh) == (sw, sh) || self.luma.len() < dw * dh {
+            return None;
+        }
+        let (cw, ch) = (dw / 2, dh / 2);
+        if try_blit(
+            input,
+            dw,
+            dh,
+            &mut self.luma[..dw * dh],
+            &mut self.chroma_u[..cw * ch],
+            &mut self.chroma_v[..cw * ch],
+        ) {
+            return Some(match *input {
+                PlanarInput::Gray { .. } => PlanarInput::Gray {
+                    y: &self.luma[..dw * dh],
+                    width: dw,
+                    height: dh,
+                    stride: dw,
+                },
+                PlanarInput::Nv12 { .. } | PlanarInput::I420 { .. } => PlanarInput::I420 {
+                    y: &self.luma[..dw * dh],
+                    u: &self.chroma_u[..cw * ch],
+                    v: &self.chroma_v[..cw * ch],
+                    width: dw,
+                    height: dh,
+                    y_stride: dw,
+                    c_stride: cw,
+                },
+            });
+        }
+        self.apply(input)
+    }
+
     /// `input` scaled to the preview's width, in these planes, or `None` when it already fits.
     /// Allocates nothing.
     pub(crate) fn apply<'a>(&'a mut self, input: &PlanarInput<'_>) -> Option<PlanarInput<'a>> {

@@ -8,13 +8,24 @@
 //! (the frame is dropped for it, and counted); the producer never waits.
 
 use std::fmt;
+use std::path::Path as FsPath;
+use std::time::{Duration, Instant};
 
 use styx_codec_api::{CodecError, Converter};
-use styx_format::{LayoutError, MediaFormat};
+use styx_format::{FourCc, LayoutError, MediaFormat};
 use styx_frame::{
-    BufferSize, FrameEntry, FrameLease, FramePool, Layouts, PoolError, packed_layouts,
+    BufferSize, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind, PoolError, packed_layouts,
 };
-use styx_scale::{Path, Software};
+use styx_scale::{Lemnos, LemnosConvert, Path, Software};
+
+fn is_gsdma_device(name: &str, driver: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let d = driver.to_ascii_lowercase();
+    n.contains("k230-gsdma")
+        || d.contains("k230-gsdma")
+        || n.contains("gsdma")
+        || d.contains("gsdma")
+}
 
 use crate::plan::{Plan, Route};
 
@@ -102,11 +113,163 @@ impl<M> Target<M> {
     }
 }
 
+/// Hardware-first converter with pre-flight filtering, runtime SW fallback, and backoff.
+enum BlitConverter {
+    Software(Software),
+    HwScaler {
+        hw: Lemnos,
+        sw: Software,
+        backoff_until: Option<Instant>,
+        failures: u32,
+    },
+    HwConvert {
+        hw: LemnosConvert,
+        sw: Software,
+        backoff_until: Option<Instant>,
+        failures: u32,
+    },
+}
+
+impl BlitConverter {
+    fn open(
+        lemnos_socket: Option<&FsPath>,
+        src: MediaFormat,
+        dst: MediaFormat,
+    ) -> Self {
+        let sw = Software::new(src.code, dst.code, Path::Fast);
+        let Some(socket) = lemnos_socket else {
+            return Self::Software(sw);
+        };
+        let src_sz = (src.resolution.width.get(), src.resolution.height.get());
+        let dst_sz = (dst.resolution.width.get(), dst.resolution.height.get());
+        if src.code == dst.code {
+            if let Ok(hw) = Lemnos::open_for_sizes(
+                socket,
+                "styx-outputs",
+                src.code,
+                Some(src_sz),
+                Some(dst_sz),
+            ) {
+                return Self::HwScaler {
+                    hw,
+                    sw,
+                    backoff_until: None,
+                    failures: 0,
+                };
+            }
+        } else if src_sz == dst_sz
+            && let Ok(hw) = LemnosConvert::open(socket, "styx-outputs", src.code, dst.code)
+        {
+            return Self::HwConvert {
+                hw,
+                sw,
+                backoff_until: None,
+                failures: 0,
+            };
+        }
+        Self::Software(sw)
+    }
+
+    fn preflight_ok<M>(
+        name: &str,
+        driver: &str,
+        src: &FrameLease<M>,
+        dst: &FrameLease<M>,
+    ) -> bool {
+        let (sc, dc) = (src.format().code, dst.format().code);
+        let (sw, sh) = (
+            src.format().resolution.width.get(),
+            src.format().resolution.height.get(),
+        );
+        let (dw, dh) = (
+            dst.format().resolution.width.get(),
+            dst.format().resolution.height.get(),
+        );
+        if is_gsdma_device(name, driver) {
+            return sc == dc && (sw, sh) == (dw, dh);
+        }
+        let n = name.to_ascii_lowercase();
+        let d = driver.to_ascii_lowercase();
+        if n.contains("multi") || d.contains("multi") || n.contains("/dev/rga") {
+            return src.memory_kind() == MemoryKind::Dmabuf
+                && dst.memory_kind() == MemoryKind::Dmabuf;
+        }
+        if n.contains("rga") || d.contains("rga") {
+            if sc == FourCc::GREY || dc == FourCc::GREY {
+                return false;
+            }
+            let (min_side, max_ratio) = if n.contains("rga3") || d.contains("rga3") {
+                (128, 8)
+            } else {
+                (34, 16)
+            };
+            if sw < min_side || sh < min_side || dw < min_side || dh < min_side {
+                return false;
+            }
+            let ratio_ok = |a: u32, b: u32| a.max(b) <= a.min(b).saturating_mul(max_ratio);
+            return ratio_ok(sw, dw) && ratio_ok(sh, dh);
+        }
+        true
+    }
+
+    fn convert<M>(&mut self, src: &FrameLease<M>, dst: &mut FrameLease<M>) -> Result<(), CodecError> {
+        let now = Instant::now();
+        let record_fail = |failures: &mut u32, until: &mut Option<Instant>| {
+            *failures = failures.saturating_add(1);
+            let shift = (*failures).saturating_sub(1).min(6);
+            *until = Some(now + Duration::from_millis(250).saturating_mul(1u32 << shift).min(Duration::from_secs(5)));
+        };
+        match self {
+            Self::Software(sw) => Converter::<M>::convert(sw, src, dst),
+            Self::HwScaler {
+                hw,
+                sw,
+                backoff_until,
+                failures,
+            } => {
+                if backoff_until.is_none_or(|t| now >= t)
+                    && Self::preflight_ok(hw.device_name(), hw.device_driver(), src, dst)
+                {
+                    match Converter::<M>::convert(hw, src, dst) {
+                        Ok(()) => {
+                            *failures = 0;
+                            *backoff_until = None;
+                            return Ok(());
+                        }
+                        Err(_) => record_fail(failures, backoff_until),
+                    }
+                }
+                Converter::<M>::convert(sw, src, dst)
+            }
+            Self::HwConvert {
+                hw,
+                sw,
+                backoff_until,
+                failures,
+            } => {
+                if backoff_until.is_none_or(|t| now >= t)
+                    && Self::preflight_ok(hw.device_name(), hw.device_driver(), src, dst)
+                {
+                    match Converter::<M>::convert(hw, src, dst) {
+                        Ok(()) => {
+                            *failures = 0;
+                            *backoff_until = None;
+                            return Ok(());
+                        }
+                        Err(_) => record_fail(failures, backoff_until),
+                    }
+                }
+                Converter::<M>::convert(sw, src, dst)
+            }
+        }
+    }
+}
+
 /// A conversion's buffers and its converter.
 struct Fallback<M> {
     from: usize,
     target: Target<M>,
-    converter: Software,
+    converter: BlitConverter,
 }
 
 /// Serves a plan's consumers frame by frame. Build it once per capture geometry.
@@ -126,6 +289,17 @@ impl<M: Default> Distributor<M> {
     /// Makes the pools of `plan`'s outputs and conversions, `depth` buffers each. Every
     /// allocation of the distributor is made here.
     pub fn new(plan: Plan, depth: usize) -> Result<Self, BuildError> {
+        Self::with_lemnos(plan, depth, None)
+    }
+
+    /// As [`Self::new`], optionally probing `lemnos_socket` for a hardware 2D blitter
+    /// (`image.scaler/1` or `image.convert/1`) for each fallback conversion, with pre-flight
+    /// filtering, runtime software fallback, and exponential backoff.
+    pub fn with_lemnos(
+        plan: Plan,
+        depth: usize,
+        lemnos_socket: Option<&FsPath>,
+    ) -> Result<Self, BuildError> {
         let outputs = plan
             .outputs()
             .iter()
@@ -140,11 +314,11 @@ impl<M: Default> Distributor<M> {
             .conversions()
             .iter()
             .map(|conversion| {
-                let input = plan.outputs()[conversion.from].format.code;
+                let input = plan.outputs()[conversion.from].format;
                 Ok(Fallback {
                     from: conversion.from,
                     target: Target::new(conversion.format, depth)?,
-                    converter: Software::new(input, conversion.format.code, Path::Fast),
+                    converter: BlitConverter::open(lemnos_socket, input, conversion.format),
                 })
             })
             .collect::<Result<Vec<_>, BuildError>>()?;
@@ -202,7 +376,9 @@ impl<M> Distributor<M> {
                 continue;
             };
             if let Some(mut lease) = fallback.target.acquire(id, timestamp) {
-                Converter::<M>::convert(&mut fallback.converter, source, &mut lease)
+                fallback
+                    .converter
+                    .convert(source, &mut lease)
                     .map_err(DeliverError::Convert)?;
                 self.conversion_leases[index] = Some(lease);
             }

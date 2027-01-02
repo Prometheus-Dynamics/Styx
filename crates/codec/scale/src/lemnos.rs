@@ -69,6 +69,18 @@ pub struct Stats {
     pub zero_copy_out_jobs: u64,
 }
 
+/// Returns `true` when `name` or `driver` identifies a Canaan K230 GSDMA 2D copy/rotate block
+/// (no hardware resize capability).
+#[must_use]
+pub fn is_gsdma_device(name: &str, driver: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let d = driver.to_ascii_lowercase();
+    n.contains("k230-gsdma")
+        || d.contains("k230-gsdma")
+        || n.contains("gsdma")
+        || d.contains("gsdma")
+}
+
 /// Capability preference rank for an `image.scaler/1` or `image.convert/1` device.
 /// Higher values are preferred: `rga3` (30) > `rga` (25) > `rga2` (20) > `k230-gsdma`/`gsdma` (15) > other (10).
 #[must_use]
@@ -440,6 +452,19 @@ impl Lemnos {
         client_name: &str,
         code: FourCc,
     ) -> Result<Self, CodecError> {
+        Self::open_for_sizes(socket, client_name, code, None, None)
+    }
+
+    /// As [`Self::open`], additionally skipping `k230-gsdma` / `gsdma` devices when
+    /// `src_size != dst_size` (defense in depth alongside Lemnos driver checks: GSDMA has no
+    /// hardware resize engine).
+    pub fn open_for_sizes(
+        socket: impl AsRef<FsPath>,
+        client_name: &str,
+        code: FourCc,
+        src_size: Option<(u32, u32)>,
+        dst_size: Option<(u32, u32)>,
+    ) -> Result<Self, CodecError> {
         let client = styx_lemnos::connect(socket, client_name).map_err(unavailable)?;
         let entries = ranked_devices(&client, IMAGE_SCALER_TAG)?;
         if entries.is_empty() {
@@ -447,9 +472,20 @@ impl Lemnos {
                 "no device provides {IMAGE_SCALER_TAG}"
             )));
         }
+        let is_resize = match (src_size, dst_size) {
+            (Some(s), Some(d)) => s != d,
+            _ => false,
+        };
         let want = code.to_u32();
         let mut last_err = None;
         for entry in entries {
+            if is_resize && is_gsdma_device(&entry.name, &entry.driver) {
+                last_err = Some(CodecError::Unavailable(format!(
+                    "{} ({}) has no hardware resize capability",
+                    entry.name, entry.driver
+                )));
+                continue;
+            }
             let mut scaler = match client.open::<dyn ImageScaler>(&entry.name) {
                 Ok(s) => s,
                 Err(e) => {
@@ -624,6 +660,14 @@ impl<M> Converter<M> for Lemnos {
             dst.resolution.width.get() as usize,
             dst.resolution.height.get() as usize,
         );
+        if (sw != dw || sh != dh)
+            && is_gsdma_device(&self.state.device_name, &self.state.device_driver)
+        {
+            return Err(CodecError::Rejected(format!(
+                "{} does not support resizing ({sw}x{sh} -> {dw}x{dh})",
+                self.state.device_name
+            )));
+        }
         if !fits_format(code, sw, sh) || !fits_format(code, dw, dh) {
             return Err(CodecError::Rejected(format!(
                 "{sw}x{sh} to {dw}x{dh}: sides do not suit {code}"
@@ -1060,6 +1104,15 @@ mod tests {
         assert!(rank_device_entry("rga", "rockchip-rga") > rank_device_entry("rga2", "rockchip-rga"));
         assert!(rank_device_entry("rga2_core0", "rga2") > rank_device_entry("gsdma0", "k230-gsdma"));
         assert!(rank_device_entry("k230-gsdma", "platform") > rank_device_entry("scaler0", "sim"));
+    }
+
+    #[test]
+    fn identifies_k230_gsdma_devices_case_insensitively() {
+        assert!(is_gsdma_device("k230-gsdma", "platform"));
+        assert!(is_gsdma_device("blitter0", "k230-gsdma"));
+        assert!(is_gsdma_device("GSDMA0", "misc"));
+        assert!(!is_gsdma_device("rga3", "rockchip-rga"));
+        assert!(!is_gsdma_device("rga2", "rockchip-rga2"));
     }
 
     #[test]

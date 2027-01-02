@@ -7,6 +7,7 @@
 //! and receiver's, as Lemnos runs them.
 
 use styx_aaa::Statistics;
+use styx_lemnos::k230isp::lens::Bank;
 use styx_lemnos::k230isp::regs::AE_GRID;
 use styx_lemnos::k230isp::stats::Raw;
 use styx_settings::IspSettings;
@@ -14,6 +15,81 @@ use styx_soft::{CfaPattern, ToneCurve};
 
 use crate::params::Params;
 use crate::stats;
+
+/// Tracks dual-bank lens shading uploads so the 634-write table is only emitted on init or when
+/// the shading table's generation/dimensions or frame size changes, alternating `Bank::Zero` and
+/// `Bank::One` on each upload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LscState {
+    next_bank: Option<Bank>,
+    last_key: Option<(u64, u32, u32, u32, u32)>,
+}
+
+impl LscState {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_bank: None,
+            last_key: None,
+        }
+    }
+
+    /// Returns `Some(bank)` when `settings.lens_shading` should be uploaded for a `width x height`
+    /// frame, flipping between `Bank::Zero` and `Bank::One`. Returns `None` if no table is set or
+    /// the previously uploaded table is unchanged.
+    pub fn next_upload(
+        &mut self,
+        settings: &IspSettings,
+        width: u32,
+        height: u32,
+    ) -> Option<Bank> {
+        let ls = settings.lens_shading.as_ref()?;
+        let key = (ls.generation, ls.width, ls.height, width, height);
+        if self.last_key == Some(key) {
+            return None;
+        }
+        let bank = match self.next_bank {
+            None | Some(Bank::Zero) => Bank::Zero,
+            Some(Bank::One) => Bank::One,
+        };
+        self.next_bank = Some(match bank {
+            Bank::Zero => Bank::One,
+            Bank::One => Bank::Zero,
+        });
+        self.last_key = Some(key);
+        Some(bank)
+    }
+
+    /// The bank that will be written on the next upload (before flipping).
+    #[must_use]
+    pub const fn upcoming_bank(&self) -> Bank {
+        match self.next_bank {
+            None | Some(Bank::Zero) => Bank::Zero,
+            Some(Bank::One) => Bank::One,
+        }
+    }
+}
+
+/// As [`params`], additionally emitting the 634-write dual-bank lens shading sequence when
+/// `lsc_state.next_upload` indicates init or a table/geometry change.
+#[must_use]
+pub fn params_with_lsc(
+    p: Params,
+    settings: &IspSettings,
+    cfa: CfaPattern,
+    (width, height): (u32, u32),
+    lsc_state: &mut LscState,
+) -> Params {
+    let p = params(p, settings, cfa, (width, height));
+    if let (Some(ls), Some(bank)) = (
+        settings.lens_shading.as_ref(),
+        lsc_state.next_upload(settings, width, height),
+    ) {
+        p.lens_shading(ls, width, height, bank, true)
+    } else {
+        p
+    }
+}
 
 /// The 12-bit scale the ISP's black levels are on (`BLS_MAX` is 4095).
 const LEVEL12: f64 = 4096.0;
@@ -117,5 +193,51 @@ mod tests {
         assert_eq!(pixels_per_block(1280, 800), 256 * 160);
         assert_eq!(pixels_per_block(1282, 806), 256 * 160);
         assert_eq!(pixels_per_block(1290, 810), 258 * 162);
+    }
+
+    #[test]
+    fn lens_shading_resamples_17x17_flips_banks_and_passes_lemnos_check() {
+        let mut s = settings();
+        s.lens_shading = Some(styx_aaa::LensShading {
+            width: 4,
+            height: 4,
+            r: vec![1.25; 16],
+            g: vec![1.0; 16],
+            b: vec![1.5; 16],
+            generation: 1,
+        });
+        let mut lsc = LscState::new();
+        let p0 = params_with_lsc(Params::new(), &s, CfaPattern::Rggb, (1280, 800), &mut lsc);
+        // Should contain the 634 LSC writes and pass Lemnos config::check.
+        assert!(p0.writes().len() > styx_lemnos::k230isp::lens::LENS_WRITES);
+        let mut buf = vec![0u8; p0.encoded_len().expect("fits MAX_WRITES")];
+        let n = p0.encode(&mut buf).expect("encodes");
+        let checked = styx_lemnos::k230isp::config::check(&buf[..n]).expect("lemnos admits LSC");
+        let sel0 = checked
+            .filter(|(addr, _)| *addr == styx_lemnos::k230isp::regs::LSC_TABLE_SEL)
+            .map(|(_, val)| val)
+            .collect::<Vec<_>>();
+        assert_eq!(sel0, vec![0], "first upload targets Bank::Zero");
+
+        // Unchanged generation must NOT re-emit LSC writes.
+        let p_same = params_with_lsc(Params::new(), &s, CfaPattern::Rggb, (1280, 800), &mut lsc);
+        assert_eq!(
+            p_same.writes().len(),
+            params(Params::new(), &s, CfaPattern::Rggb, (1280, 800))
+                .writes()
+                .len()
+        );
+
+        // Changed generation flips to Bank::One.
+        s.lens_shading.as_mut().unwrap().generation = 2;
+        let p1 = params_with_lsc(Params::new(), &s, CfaPattern::Rggb, (1280, 800), &mut lsc);
+        let mut buf1 = vec![0u8; p1.encoded_len().expect("fits MAX_WRITES")];
+        let n1 = p1.encode(&mut buf1).expect("encodes");
+        let sel1 = styx_lemnos::k230isp::config::check(&buf1[..n1])
+            .expect("lemnos admits Bank::One LSC")
+            .filter(|(addr, _)| *addr == styx_lemnos::k230isp::regs::LSC_TABLE_SEL)
+            .map(|(_, val)| val)
+            .collect::<Vec<_>>();
+        assert_eq!(sel1, vec![1], "second upload flips to Bank::One");
     }
 }

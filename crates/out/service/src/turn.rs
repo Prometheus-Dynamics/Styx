@@ -102,6 +102,26 @@ pub fn turned(media: MediaFormat, rotation: Rotation) -> Option<MediaFormat> {
 }
 
 /// Turns the picture in `src` (its own format and layouts) into `dst` (the turned format and
+/// `dst_layouts`), trying `blitter` first when supplied (for 90°/180°/270° turns on
+/// `k230-gsdma` / RGA) and falling back transparently to the SIMD CPU kernel.
+pub fn turn_with_blitter(
+    src: &FrameLease<()>,
+    dst: &mut FrameLease<()>,
+    dst_layouts: &Layouts,
+    rotation: Rotation,
+    blitter: Option<&mut crate::blitter::Blitter>,
+) -> Result<(), String> {
+    if rotation != Rotation::R0
+        && let Some(blitter) = blitter
+        && blitter.has_hw()
+        && blitter.blit(crate::blitter::BlitOp::Rotate, src, dst).is_ok()
+    {
+        return Ok(());
+    }
+    turn(src, dst, dst_layouts, rotation)
+}
+
+/// Turns the picture in `src` (its own format and layouts) into `dst` (the turned format and
 /// `dst_layouts`) and counts the pass. `dst` must be writable (sole holder).
 pub fn turn(
     src: &FrameLease<()>,

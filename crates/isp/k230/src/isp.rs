@@ -21,9 +21,11 @@ use styx_frame::{FrameEntry, FrameLease, Layouts, PlaneLayout};
 use styx_lemnos::k230isp::stats::Raw;
 use styx_lemnos::k230isp::{LAYOUT_WRITES, STATISTICS_BYTES};
 use styx_lemnos::{Client, DeviceEntry, Frames, JobStream, open_frames, open_job_stream};
+use styx_settings::IspSettings;
+use styx_soft::CfaPattern;
 
 use crate::params::{ConfigError, Params};
-use crate::settings;
+use crate::settings::{self, LscState};
 
 /// Bytes of an encoded job, with room: an [`IspJob`] is a `u64` and six `u32`s.
 const JOB_SCRATCH: usize = 64;
@@ -87,6 +89,8 @@ pub struct Isp {
     statistics: Frames<()>,
     /// The configuration buffer of the job in flight, held until its statistics come out.
     in_flight: Option<FrameLease<()>>,
+    lsc_state: LscState,
+    params_buf: Params,
     sequence: u64,
     timeout: Duration,
 }
@@ -145,9 +149,26 @@ impl Isp {
             config,
             statistics,
             in_flight: None,
+            lsc_state: LscState::new(),
+            params_buf: Params::new(),
             sequence: 0,
             timeout,
         })
+    }
+
+    /// Builds register writes from `settings` (including dual-bank LSC on init/change) and posts
+    /// them as one job. Returns the job's identity.
+    pub fn post_settings(
+        &mut self,
+        settings: &IspSettings,
+        cfa: CfaPattern,
+        size: (u32, u32),
+    ) -> Result<u64, Error> {
+        let mut p = core::mem::take(&mut self.params_buf);
+        p = settings::params_with_lsc(p, settings, cfa, size, &mut self.lsc_state);
+        let res = self.post(&p);
+        self.params_buf = p;
+        res
     }
 
     /// Posts `params` as one job: its configuration goes into a free buffer of the configuration
