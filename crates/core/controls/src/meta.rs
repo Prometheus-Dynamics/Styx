@@ -130,6 +130,8 @@ pub enum MadeBy {
     Pisp,
     /// The soft ISP made the picture.
     Soft,
+    /// The GPU ISP made the picture.
+    Gpu,
 }
 
 impl MadeBy {
@@ -138,6 +140,7 @@ impl MadeBy {
             Self::Camera => 0,
             Self::Pisp => 1,
             Self::Soft => 2,
+            Self::Gpu => 3,
         }
     }
 
@@ -146,16 +149,18 @@ impl MadeBy {
             0 => Some(Self::Camera),
             1 => Some(Self::Pisp),
             2 => Some(Self::Soft),
+            3 => Some(Self::Gpu),
             _ => None,
         }
     }
 
-    /// The name a status or tool gives it (`camera`, `pisp`, `soft`).
+    /// The name a status or tool gives it (`camera`, `pisp`, `soft`, `gpu`).
     pub const fn name(self) -> &'static str {
         match self {
             Self::Camera => "camera",
             Self::Pisp => "pisp",
             Self::Soft => "soft",
+            Self::Gpu => "gpu",
         }
     }
 
@@ -470,7 +475,7 @@ mod wire_tests {
         let mut out = [0_u8; WIRE_BYTES];
         meta.to_bytes(&mut out);
         assert_eq!(MadeBy::of(&out), Some(MadeBy::Camera));
-        for made in [MadeBy::Pisp, MadeBy::Soft, MadeBy::Camera] {
+        for made in [MadeBy::Pisp, MadeBy::Soft, MadeBy::Gpu, MadeBy::Camera] {
             made.mark(&mut out);
             assert_eq!(MadeBy::of(&out), Some(made));
             assert_eq!(
@@ -481,7 +486,7 @@ mod wire_tests {
             );
         }
         let mut unknown = out;
-        unknown[1] = 3;
+        unknown[1] = 4;
         assert_eq!(FrameMetadata::from_bytes(&unknown), None);
         assert_eq!(MadeBy::of(&unknown), None);
         MadeBy::Pisp.mark(&mut []);

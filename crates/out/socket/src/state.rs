@@ -116,6 +116,8 @@ pub enum IspActive {
     Pisp,
     /// The soft ISP.
     Soft,
+    /// The GPU ISP.
+    Gpu,
     /// Another value, passed through.
     Unknown(u64),
 }
@@ -126,6 +128,7 @@ impl IspActive {
             Self::None => 0,
             Self::Pisp => 1,
             Self::Soft => 2,
+            Self::Gpu => 3,
             Self::Unknown(code) => code,
         }
     }
@@ -135,16 +138,18 @@ impl IspActive {
             0 => Self::None,
             1 => Self::Pisp,
             2 => Self::Soft,
+            3 => Self::Gpu,
             other => Self::Unknown(other),
         }
     }
 
-    /// The name a status gives it (`none`, `pisp`, `soft`, `unknown`).
+    /// The name a status gives it (`none`, `pisp`, `soft`, `gpu`, `unknown`).
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Pisp => "pisp",
             Self::Soft => "soft",
+            Self::Gpu => "gpu",
             Self::Unknown(_) => "unknown",
         }
     }

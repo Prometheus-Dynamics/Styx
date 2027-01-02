@@ -1432,6 +1432,22 @@ impl SoftStage {
         }
     }
 
+    const fn active(&self) -> IspActive {
+        match self {
+            Self::Cpu(_) => IspActive::Soft,
+            #[cfg(feature = "gpu-isp")]
+            Self::Gpu(_) => IspActive::Gpu,
+        }
+    }
+
+    const fn made_by(&self) -> MadeBy {
+        match self {
+            Self::Cpu(_) => MadeBy::Soft,
+            #[cfg(feature = "gpu-isp")]
+            Self::Gpu(_) => MadeBy::Gpu,
+        }
+    }
+
     fn apply(&mut self, settings: &IspSettings) -> Result<(), String> {
         match self {
             Self::Cpu(stage) => stage.apply(settings).map_err(|e| e.to_string()),
@@ -1737,7 +1753,8 @@ impl Stage {
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (None, Some(soft), None, IspActive::Soft, None),
             (IspMode::Gpu, _, Ok(soft)) => {
-                (None, Some(soft), None, IspActive::Soft, gpu_fallback_reason)
+                let active = soft.active();
+                (None, Some(soft), None, active, gpu_fallback_reason)
             }
             (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
             (_, Ok(be), Ok(soft)) => (
@@ -1750,6 +1767,7 @@ impl Stage {
             // The back end without a soft fallback: it runs, and a refused frame is skipped.
             (_, Ok(be), Err(why)) => (Some(be), None, None, IspActive::Pisp, Some(why)),
             (_, Err(why), Ok(soft)) => {
+                let active = soft.active();
                 let why = match gpu_fallback_reason {
                     Some(g) => format!("{why}; {g}"),
                     None => why,
@@ -1758,7 +1776,7 @@ impl Stage {
                     None,
                     Some(soft),
                     Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
-                    IspActive::Soft,
+                    active,
                     Some(why),
                 )
             }
@@ -1782,10 +1800,12 @@ impl Stage {
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (Some(soft), None, IspActive::Soft, None),
             (IspMode::Gpu, _, Ok(soft)) => {
-                (Some(soft), None, IspActive::Soft, gpu_fallback_reason)
+                let active = soft.active();
+                (Some(soft), None, active, gpu_fallback_reason)
             }
             (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
             (_, Err(why), Ok(soft)) => {
+                let active = soft.active();
                 let why = match gpu_fallback_reason {
                     Some(g) => format!("{why}; {g}"),
                     None => why,
@@ -1793,7 +1813,7 @@ impl Stage {
                 (
                     Some(soft),
                     Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
-                    IspActive::Soft,
+                    active,
                     Some(why),
                 )
             }
@@ -2246,8 +2266,9 @@ impl Stage {
     fn show_fallback_and_left_out(&mut self, slot: &Slot, route: Route) {
         // On the switcher's soft route (or a refused try back): a frame the back end could not
         // take now (busy) and the soft ISP made is not a fallback.
-        let falling_back =
-            self.mode == IspMode::Auto && route != Route::Pisp && self.active == IspActive::Soft;
+        let falling_back = self.mode == IspMode::Auto
+            && route != Route::Pisp
+            && matches!(self.active, IspActive::Soft | IspActive::Gpu);
         if falling_back != self.fallback_shown {
             self.fallback_shown = falling_back;
             if falling_back {
@@ -2342,7 +2363,7 @@ impl Stage {
                     false
                 }
             }
-            IspActive::Soft => aaa.soft_counted,
+            IspActive::Soft | IspActive::Gpu => aaa.soft_counted,
             _ => false,
         };
         #[cfg(feature = "pisp")]
@@ -2581,7 +2602,7 @@ impl Stage {
             return false;
         };
         let len = raw.meta().to_bytes(&mut self.blob);
-        MadeBy::Soft.mark(&mut self.blob[..len]);
+        stage.made_by().mark(&mut self.blob[..len]);
         let mut made = false;
         // The 3A loop's statistics come with the first picture made (one per frame, on the frames due).
         #[cfg(feature = "aaa")]
@@ -2657,6 +2678,7 @@ impl Stage {
                             let mut cpu = cpu.with_threads(soft_isp_threads(width, height));
                             cpu.set_stall_report(Some(stall_report(&slot.isp_stall)));
                             stage = SoftStage::Cpu(cpu);
+                            MadeBy::Soft.mark(&mut self.blob[..len]);
                             if self.soft_mono {
                                 let _ = soft_apply(&mut stage, &mut self.settings, true);
                             }
@@ -2703,10 +2725,11 @@ impl Stage {
             counted |= gathering;
             made = true;
         }
+        let active = stage.active();
         self.soft = Some(stage);
         let _ = aaa_on;
         if made {
-            self.active = IspActive::Soft;
+            self.active = active;
         }
         #[cfg(feature = "aaa")]
         if let Some(aaa) = self.aaa.as_mut() {

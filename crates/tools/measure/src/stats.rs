@@ -53,7 +53,7 @@ pub struct FrameStats {
     /// Frames and capture-to-reader latency by what made each frame (the metadata's made-by
     /// byte): the camera itself (a raw socket), or an ISP on a processed socket, back end or soft.
     /// The latency is the same clock as `latency`: the sensor's capture time to the reader.
-    pub made_by: [MadeByStats; 3],
+    pub made_by: [MadeByStats; 4],
     /// Frames whose metadata named no maker this build reads.
     pub made_by_unknown: u64,
 }
@@ -82,13 +82,14 @@ pub struct MadeByStats {
 }
 
 /// The makers in [`FrameStats::made_by`]'s order.
-pub const MAKERS: [MadeBy; 3] = [MadeBy::Camera, MadeBy::Pisp, MadeBy::Soft];
+pub const MAKERS: [MadeBy; 4] = [MadeBy::Camera, MadeBy::Pisp, MadeBy::Soft, MadeBy::Gpu];
 
 const fn maker_index(made_by: MadeBy) -> usize {
     match made_by {
         MadeBy::Camera => 0,
         MadeBy::Pisp => 1,
         MadeBy::Soft => 2,
+        MadeBy::Gpu => 3,
     }
 }
 
@@ -282,12 +283,14 @@ mod tests {
         s.record_made_by(Some(MadeBy::Pisp), 100, 400);
         s.record_made_by(Some(MadeBy::Pisp), 200, 400);
         s.record_made_by(Some(MadeBy::Soft), 300, 1300);
+        s.record_made_by(Some(MadeBy::Gpu), 400, 900);
         s.record_made_by(None, 0, 1);
-        let [camera, pisp, soft] = &s.made_by;
-        assert_eq!(
-            (camera.delivered, pisp.delivered, soft.delivered),
-            (0, 2, 1)
-        );
+        let [camera, pisp, soft, gpu] = &s.made_by;
+        assert_eq!(camera.delivered, 0);
+        assert_eq!(pisp.delivered, 2);
+        assert_eq!(soft.delivered, 1);
+        assert_eq!(gpu.delivered, 1);
+        assert_eq!(gpu.latency.min(), Some(500));
         assert_eq!(
             (pisp.latency.min(), pisp.latency.max()),
             (Some(200), Some(300))
