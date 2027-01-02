@@ -67,9 +67,12 @@ pub const SETUP_BYTES: usize = 5 * 4;
 pub const SLOT_SOURCE: u32 = 0;
 /// The reference slot of the picture's first memory plane.
 pub const SLOT_PICTURE: u32 = 1;
-/// Bytes of work one job is given room for. Leaves room for scaling matrices and tile/WPP
-/// entry-point offsets alongside slice and decode parameters.
-pub const WORK_BYTES: usize = 8 * 1024;
+/// Bytes of compound-control payload one job may carry, matching Lemnos `1f990af`.
+pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Bytes of work one job is given room for, matching Lemnos `1f990af` (`MAX_WORK_BYTES = 32768`).
+/// Leaves headroom for scaling matrices, HEVC tile/WPP entry-point offsets, and up to 512 AV1
+/// `TileGroupEntry` items (~10.1 KiB total payload with sequence/frame/film-grain controls).
+pub const WORK_BYTES: usize = 32 * 1024;
 
 /// What a job's [`TAG_SETUP`] item says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
