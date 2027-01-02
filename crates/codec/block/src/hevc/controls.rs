@@ -332,7 +332,7 @@ mod tests {
         let (sps, pps, nal, header) = parsed();
         let wide = hevc::Sps {
             width: 70_000,
-            ..sps
+            ..sps.clone()
         };
         assert!(sps_control(&wide).is_err());
         let latent = hevc::Sps {

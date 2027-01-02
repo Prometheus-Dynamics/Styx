@@ -504,3 +504,80 @@ fn pps_values_outside_their_ranges_are_refused() {
     assert_eq!(pps(1000, 0), Err(Error::Invalid("init_qp_minus26")));
     assert_eq!(pps(0, -13), Err(Error::Invalid("pps_cb_qp_offset")));
 }
+
+#[test]
+fn parse_sps_retains_short_and_long_term_rps_entries() {
+    let mut w = Writer::default();
+    sps_head(&mut w, 64, 64);
+    w.u(1, 0) // conformance_window_flag
+        .ue(0) // bit_depth_luma_minus8
+        .ue(0) // bit_depth_chroma_minus8
+        .ue(4) // log2_max_pic_order_cnt_lsb_minus4 -> 8 bits
+        .u(1, 1) // sps_sub_layer_ordering_info_present_flag
+        .ue(3) // sps_max_dec_pic_buffering_minus1
+        .ue(1) // sps_max_num_reorder_pics
+        .ue(0) // sps_max_latency_increase_plus1
+        .ue(0) // log2_min_luma_coding_block_size_minus3
+        .ue(3) // log2_diff_max_min_luma_coding_block_size
+        .ue(0) // log2_min_luma_transform_block_size_minus2
+        .ue(3) // log2_diff_max_min_luma_transform_block_size
+        .ue(0) // max_transform_hierarchy_depth_inter
+        .ue(0) // max_transform_hierarchy_depth_intra
+        .u(1, 0) // scaling_list_enabled_flag
+        .u(1, 0) // amp_enabled_flag
+        .u(1, 0) // sao_enabled_flag
+        .u(1, 0); // pcm_enabled_flag
+
+    // num_short_term_ref_pic_sets = 2
+    w.ue(2);
+    // st_rps[0]: explicit {-1 (used), -3 (unused)}, positive {+2 (used)}
+    w.ue(2)
+        .ue(1)
+        .ue(0)
+        .u(1, 1)
+        .ue(1)
+        .u(1, 0)
+        .ue(1)
+        .u(1, 1);
+    // st_rps[1]: predicted from set 0 with delta_rps = -1 (sign=1, abs_minus1=0)
+    // keep entry 0 (-2), drop entry 1, keep entry 2 (+1), keep current (-1)
+    w.u(1, 1) // inter_ref_pic_set_prediction_flag
+        .u(1, 1) // delta_rps_sign = negative
+        .ue(0) // abs_delta_rps_minus1 = 0 -> delta_rps = -1
+        .u(1, 1) // neg[0]: used
+        .u(1, 0)
+        .u(1, 0) // neg[1]: unused, use_delta = 0
+        .u(1, 1) // pos[0]: used
+        .u(1, 1); // curr: used
+
+    // long_term_ref_pics_present_flag = 1, count = 2
+    w.u(1, 1)
+        .ue(2)
+        .u(8, 0x12)
+        .u(1, 1)
+        .u(8, 0x34)
+        .u(1, 0)
+        .u(1, 1) // temporal_mvp_enabled
+        .u(1, 0) // strong_intra_smoothing
+        .u(1, 0); // vui_present
+
+    let sps = parse_sps(&w.bytes()).expect("parse SPS with RPS");
+    assert_eq!(sps.num_short_term_ref_pic_sets, 2);
+    assert_eq!(sps.st_rps.len(), 2);
+    assert_eq!(sps.st_rps[0].num_negative, 2);
+    assert_eq!(sps.st_rps[0].num_positive, 1);
+    assert_eq!(&sps.st_rps[0].delta_poc_s0[..2], &[-1, -3]);
+    assert_eq!(&sps.st_rps[0].used_s0[..2], &[true, false]);
+    assert_eq!(sps.st_rps[0].delta_poc_s1[0], 2);
+    assert!(sps.st_rps[0].used_s1[0]);
+
+    assert_eq!(sps.st_rps[1].num_negative, 2);
+    assert_eq!(sps.st_rps[1].num_positive, 1);
+    assert_eq!(&sps.st_rps[1].delta_poc_s0[..2], &[-1, -2]);
+    assert_eq!(sps.st_rps[1].delta_poc_s1[0], 1);
+
+    assert!(sps.long_term_ref_pics_present);
+    assert_eq!(sps.num_long_term_ref_pics_sps, 2);
+    assert_eq!(&sps.lt_ref_pic_poc_lsb_sps[..2], &[0x12, 0x34]);
+    assert_eq!(&sps.used_by_curr_pic_lt_sps[..2], &[true, false]);
+}

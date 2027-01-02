@@ -21,9 +21,12 @@ pub struct Job<'a> {
     pub setup: Setup,
     /// The stamp of this job, which the picture carries if it is the last slice's job.
     pub stamp_ns: u64,
-    /// The stream buffer holding the slice, from its first byte.
+    /// The stream buffer holding the slice.
     pub source: u32,
-    /// Bytes of the source the block reads: the slice with its start code.
+    /// Byte offset of the slice payload inside `source` (0 for Annex B, 3 when stripping a
+    /// leading `00 00 01` start code for `StartCode::None`).
+    pub source_offset: u32,
+    /// Bytes of the source the block reads from `source_offset`.
     pub source_len: u32,
     /// The buffer the picture is decoded into.
     pub picture: u32,
@@ -38,7 +41,7 @@ pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
         BufferRef {
             slot: SLOT_SOURCE,
             buffer: job.source,
-            offset: 0,
+            offset: job.source_offset,
             length: job.source_len,
         },
         BufferRef {

@@ -274,6 +274,15 @@ fn resolve(set: &ScalingLists, base: Option<&Lists>) -> Lists {
     out
 }
 
+/// Returns a flat 16s scaling matrix (all 4x4 and 8x8 entries set to `16`) so stateless drivers
+/// such as `rkvdec`/`hantro` never retain a stale matrix from an earlier stream.
+pub const fn flat_scaling_matrix() -> sys::ScalingMatrix {
+    sys::ScalingMatrix {
+        scaling_list_4x4: [[16; 16]; 6],
+        scaling_list_8x8: [[16; 64]; 6],
+    }
+}
+
 /// The scaling matrix that applies to a slice, in raster order, or `None` for a flat one: the
 /// PPS's matrix when it has one, else the SPS's.
 pub fn scaling_matrix(sps: &Sps, pps: &Pps) -> Option<sys::ScalingMatrix> {
@@ -343,15 +352,19 @@ const fn slice_type(kind: SliceKind) -> u8 {
 }
 
 /// `V4L2_CID_STATELESS_H264_SLICE_PARAMS` for a slice. `header_bit_size` counts from the start
-/// of the job's buffer (the start code first) to the slice data, through the emulation
-/// prevention bytes the stream has.
-fn slice_params(view: &SliceView<'_>) -> Result<sys::SliceParams, CodecError> {
+/// of the job's buffer (including the start code when `start_code` is [`StartCode::AnnexB`], or
+/// starting at the NAL header byte for [`StartCode::None`]) to the slice data, through any
+/// emulation prevention bytes in the stream.
+fn slice_params(
+    view: &SliceView<'_>,
+    start_code: StartCode,
+) -> Result<sys::SliceParams, CodecError> {
     use sys::slice_flags as f;
     let h = view.header;
     let rbsp_byte = h.data_bit_offset / 8;
     let raw_byte = raw_index(view.raw, rbsp_byte)
         .ok_or_else(|| CodecError::Rejected("the slice data is past the NAL unit".into()))?;
-    let bits = (START_CODE_LEN + raw_byte) * 8 + h.data_bit_offset % 8;
+    let bits = (start_code.prefix_len() + raw_byte) * 8 + h.data_bit_offset % 8;
     let mut p = sys::SliceParams {
         header_bit_size: fit(bits, "the slice header size")?,
         first_mb_in_slice: h.first_mb_in_slice,
@@ -455,19 +468,59 @@ pub enum DecodeMode {
     SliceBased,
 }
 
-/// Writes the block's controls for a slice into `out`, which the caller has cleared, using
-/// [`DecodeMode::SliceBased`]. An error refuses the slice: a value that does not fit its
-/// structure, or a slice the controls cannot express.
-pub fn write(view: &SliceView<'_>, out: &mut Controls) -> Result<(), CodecError> {
-    write_with_mode(view, DecodeMode::SliceBased, out)
+/// Stateless H.264 start-code mode (`V4L2_CID_STATELESS_H264_START_CODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartCode {
+    /// Slices carry no Annex B start code (`V4L2_STATELESS_H264_START_CODE_NONE`, e.g. Cedrus).
+    None,
+    /// Slices carry an Annex B start code `00 00 01` (`V4L2_STATELESS_H264_START_CODE_ANNEX_B`).
+    #[default]
+    AnnexB,
 }
 
-/// Writes the block's controls for a slice or frame into `out`, which the caller has cleared.
+impl StartCode {
+    /// Leading start-code bytes present in the job's input buffer.
+    pub const fn prefix_len(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::AnnexB => START_CODE_LEN,
+        }
+    }
+
+    const fn cid_value(self) -> i32 {
+        match self {
+            Self::None => sys::START_CODE_NONE,
+            Self::AnnexB => sys::START_CODE_ANNEX_B,
+        }
+    }
+}
+
+/// Writes the block's controls for a slice into `out`, which the caller has cleared, using
+/// [`DecodeMode::SliceBased`] and [`StartCode::AnnexB`]. An error refuses the slice: a value
+/// that does not fit its structure, or a slice the controls cannot express.
+pub fn write(view: &SliceView<'_>, out: &mut Controls) -> Result<(), CodecError> {
+    write_with_options(view, DecodeMode::SliceBased, StartCode::AnnexB, out)
+}
+
+/// Writes the block's controls for a slice or frame into `out`, which the caller has cleared,
+/// using [`StartCode::AnnexB`].
 /// In [`DecodeMode::FrameBased`], `CID_DECODE_MODE` is set to `DECODE_MODE_FRAME_BASED` (`1`)
 /// and slice-only controls (`CID_SLICE_PARAMS`, `CID_PRED_WEIGHTS`) are omitted.
 pub fn write_with_mode(
     view: &SliceView<'_>,
     mode: DecodeMode,
+    out: &mut Controls,
+) -> Result<(), CodecError> {
+    write_with_options(view, mode, StartCode::AnnexB, out)
+}
+
+/// Writes the block's controls for a slice or frame into `out`, which the caller has cleared.
+/// Always emits `CID_SCALING_MATRIX` (flat 16s when absent in SPS/PPS) so stateless drivers do
+/// not retain stale matrices from earlier streams.
+pub fn write_with_options(
+    view: &SliceView<'_>,
+    mode: DecodeMode,
+    start_code: StartCode,
     out: &mut Controls,
 ) -> Result<(), CodecError> {
     if view.header.redundant_pic_cnt != 0 {
@@ -483,17 +536,19 @@ pub fn write_with_mode(
         DecodeMode::SliceBased => sys::DECODE_MODE_SLICE_BASED,
     };
     out.push(sys::CID_DECODE_MODE, &decode_mode.to_le_bytes());
-    out.push(sys::CID_START_CODE, &sys::START_CODE_ANNEX_B.to_le_bytes());
+    out.push(sys::CID_START_CODE, &start_code.cid_value().to_le_bytes());
     out.push(sys::CID_SPS, sps.as_bytes());
     out.push(sys::CID_PPS, pps.as_bytes());
-    if let Some(matrix) = matrix {
-        out.push(sys::CID_SCALING_MATRIX, matrix.as_bytes());
-    }
+    let emitted_matrix = matrix.unwrap_or_else(flat_scaling_matrix);
+    out.push(sys::CID_SCALING_MATRIX, emitted_matrix.as_bytes());
     if mode == DecodeMode::SliceBased {
         if let Some(weights) = pred_weights(view.header)? {
             out.push(sys::CID_PRED_WEIGHTS, weights.as_bytes());
         }
-        out.push(sys::CID_SLICE_PARAMS, slice_params(view)?.as_bytes());
+        out.push(
+            sys::CID_SLICE_PARAMS,
+            slice_params(view, start_code)?.as_bytes(),
+        );
     }
     out.push(sys::CID_DECODE_PARAMS, decode_params(view)?.as_bytes());
     Ok(())

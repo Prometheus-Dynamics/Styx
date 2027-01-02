@@ -261,7 +261,7 @@ fn skip_scaling_list_data(r: &mut BitReader<'_>) -> Result<()> {
 }
 
 /// A sequence parameter set (7.3.2.2), as far as the VUI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sps {
     /// `sps_video_parameter_set_id`.
     pub vps_id: u8,
@@ -325,6 +325,8 @@ pub struct Sps {
     pub pcm_loop_filter_disabled: bool,
     /// `num_short_term_ref_pic_sets`.
     pub num_short_term_ref_pic_sets: u8,
+    /// Parsed `st_ref_pic_set` entries (`st_rps.len() == num_short_term_ref_pic_sets`).
+    pub st_rps: Vec<StRps>,
     /// `long_term_ref_pics_present_flag`.
     pub long_term_ref_pics_present: bool,
     /// `num_long_term_ref_pics_sps`.
@@ -470,9 +472,11 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     }
     let num_sets = r.ue_max(MAX_ST_RPS, "num_short_term_ref_pic_sets")?;
     sps.num_short_term_ref_pic_sets = num_sets as u8;
+    sps.st_rps = Vec::with_capacity(num_sets as usize);
     let mut previous = StRps::default();
     for index in 0..num_sets {
         previous = parse_st_rps(&mut r, index, &previous)?;
+        sps.st_rps.push(previous);
     }
     sps.long_term_ref_pics_present = r.flag()?;
     if sps.long_term_ref_pics_present {

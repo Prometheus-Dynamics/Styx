@@ -219,7 +219,8 @@ fn check_stream(name: &str, stream: &[u8], expect: &str) {
 
     fn finish(dpb: &mut Dpb, pocs: &mut PocState, pending: &mut Option<Pending>) {
         if let Some(p) = pending.take() {
-            dpb.mark(&p.header, &p.sps, p.picture as u64, p.pic.stored());
+            dpb.mark(&p.header, &p.sps, p.picture as u64, p.pic.stored())
+                .expect("DPB mark");
             pocs.commit(&p.header, &p.pic);
         }
     }

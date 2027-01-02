@@ -404,7 +404,16 @@ pub fn parse_slice_header(
     if pps.cabac && !matches!(kind, SliceKind::I | SliceKind::SI) {
         h.cabac_init_idc = r.ue_max(2, "cabac_init_idc")? as u8;
     }
-    h.qp_delta = r.se_range(-(26 + 48), 25, "slice_qp_delta")?;
+    let qp_delta = r.se()?;
+    let qp_bd_offset_y = 6 * i32::from(sps.bit_depth_luma_minus8);
+    let slice_qpy = pps
+        .pic_init_qp
+        .checked_add(qp_delta)
+        .ok_or(Error::Invalid("slice_qp_delta"))?;
+    if !(-qp_bd_offset_y..=51).contains(&slice_qpy) {
+        return Err(Error::Invalid("slice_qp_delta"));
+    }
+    h.qp_delta = qp_delta;
     if matches!(kind, SliceKind::SP | SliceKind::SI) {
         if kind == SliceKind::SP {
             h.sp_for_switch = r.flag()?;

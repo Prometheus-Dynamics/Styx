@@ -506,7 +506,85 @@ fn frame_based_mode_sets_decode_mode_and_omits_slice_controls() {
     let t = tags(seen);
     assert!(t.contains(&sys::CID_SPS));
     assert!(t.contains(&sys::CID_PPS));
+    assert!(t.contains(&sys::CID_SCALING_MATRIX));
     assert!(t.contains(&sys::CID_DECODE_PARAMS));
     assert!(!t.contains(&sys::CID_SLICE_PARAMS));
     assert!(!t.contains(&sys::CID_PRED_WEIGHTS));
+}
+
+#[test]
+fn frame_based_mode_passes_all_slice_nals_in_access_unit() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut decoder = decoder(&state);
+    decoder.set_decode_mode(h264::DecodeMode::FrameBased);
+    decoder.set_parameter_sets(STREAM).unwrap();
+    let pool = pool();
+    let mut held = Vec::new();
+    let slices = fixture_slices();
+    let mut au = slices[0].clone();
+    au.extend_from_slice(&slices[1]);
+    decode(&mut decoder, &pool, &mut held, &au, 0).unwrap();
+
+    let state = state.lock().unwrap();
+    let src = state.jobs[0]
+        .refs
+        .iter()
+        .find(|r| r.slot == SLOT_SOURCE)
+        .expect("source ref");
+    assert_eq!(src.offset, 0);
+    assert_eq!(src.length as usize, au.len());
+}
+
+#[test]
+fn start_code_none_strips_prefix_adjusts_header_bits_and_emits_flat_matrix() {
+    let state_annexb = Arc::new(Mutex::new(State::default()));
+    let mut dec_annexb = decoder(&state_annexb);
+    dec_annexb.set_parameter_sets(STREAM).unwrap();
+
+    let state_none = Arc::new(Mutex::new(State::default()));
+    let mut dec_none = decoder(&state_none);
+    dec_none.set_start_code(h264::StartCode::None);
+    assert_eq!(dec_none.start_code(), h264::StartCode::None);
+    dec_none.set_parameter_sets(STREAM).unwrap();
+
+    let pool = pool();
+    let mut held_a = Vec::new();
+    let mut held_b = Vec::new();
+    let slice = &fixture_slices()[0];
+    decode(&mut dec_annexb, &pool, &mut held_a, slice, 0).unwrap();
+    decode(&mut dec_none, &pool, &mut held_b, slice, 0).unwrap();
+
+    let sa = state_annexb.lock().unwrap();
+    let sn = state_none.lock().unwrap();
+    let job_a = &sa.jobs[0];
+    let job_n = &sn.jobs[0];
+
+    assert_eq!(
+        word(item(job_n, sys::CID_START_CODE), 0) as i32,
+        sys::START_CODE_NONE
+    );
+    let src_n = job_n
+        .refs
+        .iter()
+        .find(|r| r.slot == SLOT_SOURCE)
+        .expect("source ref");
+    assert_eq!(src_n.offset, 3);
+    assert_eq!(src_n.length as usize, slice.len() - 3);
+
+    let sp_a: sys::SliceParams = read(
+        item(job_a, sys::CID_SLICE_PARAMS),
+        sys::SliceParams::as_bytes_mut,
+    );
+    let sp_n: sys::SliceParams = read(
+        item(job_n, sys::CID_SLICE_PARAMS),
+        sys::SliceParams::as_bytes_mut,
+    );
+    assert_eq!(sp_n.header_bit_size + 24, sp_a.header_bit_size);
+
+    let matrix: sys::ScalingMatrix = read(
+        item(job_n, sys::CID_SCALING_MATRIX),
+        sys::ScalingMatrix::as_bytes_mut,
+    );
+    assert_eq!(matrix.scaling_list_4x4, [[16; 16]; 6]);
+    assert_eq!(matrix.scaling_list_8x8, [[16; 64]; 6]);
 }

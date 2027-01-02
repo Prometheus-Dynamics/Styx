@@ -309,9 +309,12 @@ impl Dpb {
     /// The marking after the reference picture of header `h`, decoded by the job stamped
     /// `stamp_ns`, with the order counts it keeps (8.2.5). A non-reference picture is not kept.
     /// A memory management operation that names a frame the tracker does not hold does nothing.
-    pub fn mark(&mut self, h: &SliceHeader, sps: &Sps, stamp_ns: u64, poc: Poc) {
+    ///
+    /// Returns an error if all [`DPB_SIZE`] slots are occupied by long-term references and no
+    /// slot can be evicted for the new reference picture.
+    pub fn mark(&mut self, h: &SliceHeader, sps: &Sps, stamp_ns: u64, poc: Poc) -> Result<()> {
         if h.nal_ref_idc == 0 {
-            return;
+            return Ok(());
         }
         let max = sps.max_frame_num();
         let cur = h.frame_num;
@@ -387,11 +390,15 @@ impl Dpb {
             Some(free) => free,
             None => {
                 self.evict_short(cur, max);
-                self.slots.iter().position(Option::is_none).unwrap_or(0)
+                self.slots
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(Error::Invalid("DPB is full of long-term reference frames"))?
             }
         };
         self.slots[slot] = Some(frame);
         self.prev_ref_frame_num = frame_num;
+        Ok(())
     }
 
     /// Removes the short-term frame with the smallest `FrameNumWrap`, the sliding window's

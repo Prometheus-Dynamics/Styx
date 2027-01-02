@@ -31,7 +31,7 @@ use styx_codec_api::{
 
 use crate::bitstream::unescape;
 use crate::decoder::Session;
-use crate::h264::controls::{self, Controls, DecodeMode, SliceView};
+use crate::h264::controls::{self, Controls, DecodeMode, SliceView, StartCode};
 use crate::h264::dpb::{Dpb, NONE};
 use crate::h264::poc::{Pic, PocState};
 use crate::h264::ps::{Pps, Sps, parse_pps, parse_sps, peek_pps_id};
@@ -73,6 +73,7 @@ pub struct H264Decoder {
     work: Box<[u8]>,
     stamps: Stamps,
     decode_mode: DecodeMode,
+    start_code: StartCode,
 }
 
 impl H264Decoder {
@@ -93,6 +94,7 @@ impl H264Decoder {
             work: vec![0; work::WORK_BYTES].into_boxed_slice(),
             stamps: Stamps::default(),
             decode_mode: DecodeMode::SliceBased,
+            start_code: StartCode::AnnexB,
         }
     }
 
@@ -104,6 +106,18 @@ impl H264Decoder {
     /// Returns the configured stateless decode mode.
     pub fn decode_mode(&self) -> DecodeMode {
         self.decode_mode
+    }
+
+    /// Sets the stateless start-code mode ([`StartCode::AnnexB`] by default).
+    /// When set to [`StartCode::None`], a leading `00 00 01` start code on the input buffer is
+    /// skipped via `source_offset` and `header_bit_size` omits the 24-bit prefix.
+    pub fn set_start_code(&mut self, start_code: StartCode) {
+        self.start_code = start_code;
+    }
+
+    /// Returns the configured stateless start-code mode.
+    pub fn start_code(&self) -> StartCode {
+        self.start_code
     }
 
     /// Whether a session is open.
@@ -124,15 +138,24 @@ impl H264Decoder {
     /// Puts the picture being decoded into the tracker, as the next picture would. Call it at the
     /// end of a stream so its last picture can be a reference.
     pub fn flush(&mut self) {
+        let _ = self.try_flush();
+    }
+
+    /// Like [`H264Decoder::flush`], returning an error if the DPB is full of long-term
+    /// reference frames.
+    pub fn try_flush(&mut self) -> Result<(), CodecError> {
         if let Some(current) = self.current.take() {
-            self.dpb.mark(
-                &current.header,
-                &current.sps,
-                current.stamp_ns,
-                current.pic.stored(),
-            );
+            self.dpb
+                .mark(
+                    &current.header,
+                    &current.sps,
+                    current.stamp_ns,
+                    current.pic.stored(),
+                )
+                .map_err(rejected)?;
             self.poc.commit(&current.header, &current.pic);
         }
+        Ok(())
     }
 
     /// Reads the SPSs and PPSs of an Annex B byte stream and keeps them by id: a set with an id
@@ -231,23 +254,61 @@ impl<M> Decoder<M> for H264Decoder {
             .plane(0)
             .ok_or_else(|| rejected("the input has no plane"))?
             .data;
-        if data.get(..START_CODE_LEN) != Some(&[0, 0, 1]) {
-            return Err(rejected("the slice does not start with a start code"));
-        }
-        let NalUnit {
-            nal_ref_idc,
-            unit_type,
-            raw,
-        } = nal_units(data)
-            .next()
-            .ok_or_else(|| rejected("no NAL unit"))?;
-        if data.get(START_CODE_LEN..START_CODE_LEN + raw.len()) != Some(raw) {
-            return Err(rejected("the slice is not the input's first NAL unit"));
-        }
-        if unit_type != 1 && unit_type != 5 {
-            return Err(rejected("the first NAL unit is not a frame slice"));
-        }
-        let source_len = START_CODE_LEN + raw.len();
+        let (nal_ref_idc, unit_type, raw, source_offset, source_len) =
+            if self.start_code == StartCode::None && data.get(..START_CODE_LEN) != Some(&[0, 0, 1])
+            {
+                let Some(&header_byte) = data.first() else {
+                    return Err(rejected("no NAL unit"));
+                };
+                let nal_ref_idc = (header_byte >> 5) & 3;
+                let unit_type = header_byte & 0x1f;
+                if unit_type != 1 && unit_type != 5 {
+                    return Err(rejected("the first NAL unit is not a frame slice"));
+                }
+                (nal_ref_idc, unit_type, data, 0usize, data.len())
+            } else {
+                if data.get(..START_CODE_LEN) != Some(&[0, 0, 1]) {
+                    return Err(rejected("the slice does not start with a start code"));
+                }
+                let NalUnit {
+                    nal_ref_idc,
+                    unit_type,
+                    raw,
+                } = nal_units(data)
+                    .next()
+                    .ok_or_else(|| rejected("no NAL unit"))?;
+                if data.get(START_CODE_LEN..START_CODE_LEN + raw.len()) != Some(raw) {
+                    return Err(rejected("the slice is not the input's first NAL unit"));
+                }
+                if unit_type != 1 && unit_type != 5 {
+                    return Err(rejected("the first NAL unit is not a frame slice"));
+                }
+                let end = match self.decode_mode {
+                    DecodeMode::SliceBased => START_CODE_LEN + raw.len(),
+                    DecodeMode::FrameBased => {
+                        let mut end = START_CODE_LEN + raw.len();
+                        let base = data.as_ptr() as usize;
+                        for nal in nal_units(data).skip(1) {
+                            if nal.unit_type == 1 || nal.unit_type == 5 {
+                                let nal_end = (nal.raw.as_ptr() as usize - base) + nal.raw.len();
+                                end = end.max(nal_end);
+                            }
+                        }
+                        end
+                    }
+                };
+                let source_offset = match self.start_code {
+                    StartCode::None => START_CODE_LEN,
+                    StartCode::AnnexB => 0,
+                };
+                (
+                    nal_ref_idc,
+                    unit_type,
+                    raw,
+                    source_offset,
+                    end - source_offset,
+                )
+            };
         if self.scratch.len() < raw.len() {
             self.scratch.resize(raw.len(), 0);
         }
@@ -296,7 +357,7 @@ impl<M> Decoder<M> for H264Decoder {
             ));
         }
         if starts_picture {
-            self.flush();
+            self.try_flush()?;
         }
         let sps = &self.spss[sps_at];
         let pps = &self.ppss[pps_at];
@@ -326,7 +387,8 @@ impl<M> Decoder<M> for H264Decoder {
             lists: &lists,
             dpb: &self.dpb,
         };
-        controls::write_with_mode(&view, self.decode_mode, &mut self.controls).map_err(rejected)?;
+        controls::write_with_options(&view, self.decode_mode, self.start_code, &mut self.controls)
+            .map_err(rejected)?;
         let controls: Vec<(u32, &[u8])> = self.controls.iter().collect();
 
         let stamp_ns = self
@@ -343,6 +405,7 @@ impl<M> Decoder<M> for H264Decoder {
             },
             stamp_ns,
             source,
+            source_offset: u32::try_from(source_offset).map_err(|_| rejected("slice offset"))?,
             source_len: u32::try_from(source_len).map_err(|_| rejected("slice length"))?,
             picture,
             controls: &controls,

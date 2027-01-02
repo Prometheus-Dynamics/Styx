@@ -597,7 +597,7 @@ fn the_openh264_reference_lists_name_the_previous_frame() {
             assert_eq!(frame.frame_num, h.frame_num - 1);
         }
         state.commit(h, &pic);
-        dpb.mark(h, &sps, index as u64, pic.stored());
+        dpb.mark(h, &sps, index as u64, pic.stored()).unwrap();
     }
     assert_eq!(dpb.frames().count(), 1);
 }
@@ -864,7 +864,7 @@ fn field_pictures_and_gaps_are_refused_as_unsupported() {
 
     let mut dpb = Dpb::new();
     let idr = ctx.header(&SliceSpec::idr(PpsSpec::plain(0)));
-    dpb.mark(&idr, &ctx.sps, 0, Poc::default());
+    dpb.mark(&idr, &ctx.sps, 0, Poc::default()).unwrap();
     let mut gap = SliceSpec::p(PpsSpec::plain(0), 2);
     gap.ref_idc = 2;
     let h = ctx.header(&gap);
@@ -1006,7 +1006,7 @@ fn a_b_frame_lists_order_by_order_count_and_list_1_starts_with_the_later_frame()
         let h = ctx.header(&spec);
         let pic = state.compute(&h, &ctx.sps).unwrap();
         state.commit(&h, &pic);
-        dpb.mark(&h, &ctx.sps, i as u64, pic.stored());
+        dpb.mark(&h, &ctx.sps, i as u64, pic.stored()).unwrap();
     }
     let mut b = SliceSpec::p(pps, 2);
     b.slice_type = 6;
@@ -1045,7 +1045,7 @@ fn list_1_identical_to_list_0_has_its_first_two_switched() {
         let h = ctx.header(&spec);
         let pic = state.compute(&h, &ctx.sps).unwrap();
         state.commit(&h, &pic);
-        dpb.mark(&h, &ctx.sps, u64::from(i), pic.stored());
+        dpb.mark(&h, &ctx.sps, u64::from(i), pic.stored()).unwrap();
     }
     let mut b = SliceSpec::p(pps, 2);
     b.slice_type = 6;
@@ -1072,14 +1072,14 @@ fn a_list_modification_moves_the_named_frame_to_the_front() {
     let idr = ctx.header(&SliceSpec::idr(PpsSpec::plain(0)));
     let pic = state.compute(&idr, &ctx.sps).unwrap();
     state.commit(&idr, &pic);
-    dpb.mark(&idr, &ctx.sps, 0, pic.stored());
+    dpb.mark(&idr, &ctx.sps, 0, pic.stored()).unwrap();
     for fnum in 1..=2 {
         let mut s = SliceSpec::p(PpsSpec::plain(0), fnum);
         s.ref_idc = 2;
         let h = ctx.header(&s);
         let pic = state.compute(&h, &ctx.sps).unwrap();
         state.commit(&h, &pic);
-        dpb.mark(&h, &ctx.sps, u64::from(fnum), pic.stored());
+        dpb.mark(&h, &ctx.sps, u64::from(fnum), pic.stored()).unwrap();
     }
     // The current frame is 3. Abs diff minus one 2 gives picture number 0: the IDR, which the
     // list would otherwise have last.
@@ -1102,7 +1102,7 @@ fn a_modification_of_a_missing_frame_is_refused() {
     let ctx = Ctx::new(SpsSpec::baseline(2, 2, 2), PpsSpec::plain(0));
     let mut dpb = Dpb::new();
     let idr = ctx.header(&SliceSpec::idr(PpsSpec::plain(0)));
-    dpb.mark(&idr, &ctx.sps, 0, Poc::default());
+    dpb.mark(&idr, &ctx.sps, 0, Poc::default()).unwrap();
     let mut s = SliceSpec::p(PpsSpec::plain(0), 1);
     s.rpl[0] = Some(vec![(0, 4)]);
     let h = ctx.header(&s);
@@ -1117,12 +1117,13 @@ fn the_sliding_window_keeps_the_newest_max_num_ref_frames() {
     let ctx = Ctx::new(SpsSpec::baseline(2, 2, 2), PpsSpec::plain(0));
     let mut dpb = Dpb::new();
     let idr = ctx.header(&SliceSpec::idr(PpsSpec::plain(0)));
-    dpb.mark(&idr, &ctx.sps, 0, Poc::default());
+    dpb.mark(&idr, &ctx.sps, 0, Poc::default()).unwrap();
     for fnum in 1..=3 {
         let mut s = SliceSpec::p(PpsSpec::plain(0), fnum);
         s.ref_idc = 2;
         let h = ctx.header(&s);
-        dpb.mark(&h, &ctx.sps, u64::from(fnum), Poc::default());
+        dpb.mark(&h, &ctx.sps, u64::from(fnum), Poc::default())
+            .unwrap();
     }
     let mut kept: Vec<u32> = dpb.frames().map(|(_, f)| f.frame_num).collect();
     kept.sort_unstable();
@@ -1134,13 +1135,13 @@ fn mmco_1_unmarks_and_mmco_6_marks_the_current_frame_long_term() {
     let ctx = Ctx::new(SpsSpec::baseline(3, 2, 2), PpsSpec::plain(0));
     let mut dpb = Dpb::new();
     let idr = ctx.header(&SliceSpec::idr(PpsSpec::plain(0)));
-    dpb.mark(&idr, &ctx.sps, 0, Poc::default());
+    dpb.mark(&idr, &ctx.sps, 0, Poc::default()).unwrap();
     // Frame 1 becomes long-term index 0 (mmco 6).
     let mut s1 = SliceSpec::p(PpsSpec::plain(0), 1);
     s1.ref_idc = 2;
     s1.mmco = Some(vec![(6, 0, 0)]);
     let h1 = ctx.header(&s1);
-    dpb.mark(&h1, &ctx.sps, 1, Poc::default());
+    dpb.mark(&h1, &ctx.sps, 1, Poc::default()).unwrap();
     // Frame 2 with the sliding window keeps the IDR, and the list puts the long-term frame last.
     let mut s2 = SliceSpec::p(PpsSpec::plain(0), 2);
     s2.ref_idc = 2;
@@ -1156,7 +1157,7 @@ fn mmco_1_unmarks_and_mmco_6_marks_the_current_frame_long_term() {
         })
         .collect();
     assert_eq!(frames, [(0, None), (1, Some(0))]);
-    dpb.mark(&h2, &ctx.sps, 2, Poc::default());
+    dpb.mark(&h2, &ctx.sps, 2, Poc::default()).unwrap();
     assert_eq!(dpb.max_long_term_idx(), None);
 
     // Frame 3 with mmco 1 (difference minus one 0: picture number 3 - 1 = 2, the short-term
@@ -1165,7 +1166,7 @@ fn mmco_1_unmarks_and_mmco_6_marks_the_current_frame_long_term() {
     s3.ref_idc = 2;
     s3.mmco = Some(vec![(1, 0, 0)]);
     let h3 = ctx.header(&s3);
-    dpb.mark(&h3, &ctx.sps, 3, Poc::default());
+    dpb.mark(&h3, &ctx.sps, 3, Poc::default()).unwrap();
     let kept: Vec<(u32, Option<u32>)> = dpb
         .frames()
         .map(|(_, f)| (f.frame_num, f.long_term))
@@ -1181,8 +1182,92 @@ fn a_non_reference_picture_is_not_kept() {
     let mut s = SliceSpec::p(PpsSpec::plain(0), 0);
     s.ref_idc = 0;
     let h = ctx.header(&s);
-    dpb.mark(&h, &ctx.sps, 0, Poc::default());
+    dpb.mark(&h, &ctx.sps, 0, Poc::default()).unwrap();
     assert_eq!(dpb.frames().count(), 0);
+}
+
+#[test]
+fn slice_qp_delta_validates_resulting_slice_qpy_range() {
+    // PpsSpec::plain sets pic_init_qp_minus26 = -4 (pic_init_qp = 22).
+    // qp_delta = 29 yields SliceQPY = 51 (valid even though > 25).
+    let sps_spec = SpsSpec::baseline(2, 2, 2);
+    let ctx = Ctx::new(sps_spec.clone(), PpsSpec::plain(0));
+    let mut s_ok = SliceSpec::idr(PpsSpec::plain(0));
+    s_ok.qp_delta = 29;
+    let h = parse_slice_header(&s_ok.rbsp(&sps_spec), 5, 3, &ctx.sps, &ctx.pps).unwrap();
+    assert_eq!(h.qp_delta, 29);
+
+    // qp_delta = 30 yields SliceQPY = 52 (invalid).
+    let mut s_hi = SliceSpec::idr(PpsSpec::plain(0));
+    s_hi.qp_delta = 30;
+    assert!(matches!(
+        parse_slice_header(&s_hi.rbsp(&sps_spec), 5, 3, &ctx.sps, &ctx.pps),
+        Err(Error::Invalid("slice_qp_delta"))
+    ));
+
+    // qp_delta = -23 yields SliceQPY = -1 (invalid for 8-bit luma, QpBdOffsetY = 0).
+    let mut s_lo = SliceSpec::idr(PpsSpec::plain(0));
+    s_lo.qp_delta = -23;
+    assert!(matches!(
+        parse_slice_header(&s_lo.rbsp(&sps_spec), 5, 3, &ctx.sps, &ctx.pps),
+        Err(Error::Invalid("slice_qp_delta"))
+    ));
+
+    // 10-bit luma (QpBdOffsetY = 12) accepts SliceQPY = -12 (qp_delta = -34) and refuses -13.
+    let mut sps10 = ctx.sps.clone();
+    sps10.bit_depth_luma_minus8 = 2;
+    let mut s10_ok = SliceSpec::idr(PpsSpec::plain(0));
+    s10_ok.qp_delta = -34;
+    assert_eq!(
+        parse_slice_header(&s10_ok.rbsp(&sps_spec), 5, 3, &sps10, &ctx.pps)
+            .unwrap()
+            .qp_delta,
+        -34
+    );
+    let mut s10_lo = SliceSpec::idr(PpsSpec::plain(0));
+    s10_lo.qp_delta = -35;
+    assert!(matches!(
+        parse_slice_header(&s10_lo.rbsp(&sps_spec), 5, 3, &sps10, &ctx.pps),
+        Err(Error::Invalid("slice_qp_delta"))
+    ));
+}
+
+#[test]
+fn dpb_full_of_long_term_refs_returns_error_without_evicting_slot_zero() {
+    let mut sps_spec = SpsSpec::baseline(16, 2, 2);
+    sps_spec.log2_frame_num = 6;
+    let ctx = Ctx::new(sps_spec, PpsSpec::plain(0));
+    let mut dpb = Dpb::new();
+    let mut idr = SliceSpec::idr(PpsSpec::plain(0));
+    idr.long_term_reference = true;
+    dpb.mark(&ctx.header(&idr), &ctx.sps, 100, Poc::default())
+        .unwrap();
+
+    // Expand max_long_term_frame_idx to 15 and fill slots 1..=15 with long-term refs.
+    for idx in 1..=15u32 {
+        let mut s = SliceSpec::p(PpsSpec::plain(0), idx);
+        s.ref_idc = 2;
+        s.mmco = if idx == 1 {
+            Some(vec![(4, 0, 16), (6, 0, idx)])
+        } else {
+            Some(vec![(6, 0, idx)])
+        };
+        dpb.mark(&ctx.header(&s), &ctx.sps, 100 + u64::from(idx), Poc::default())
+            .unwrap();
+    }
+    assert_eq!(dpb.frames().count(), 16);
+    assert_eq!(dpb.get(0).unwrap().stamp_ns, 100);
+
+    // Next short-term reference frame cannot evict any long-term slot -> explicit error.
+    let mut overflow = SliceSpec::p(PpsSpec::plain(0), 16);
+    overflow.ref_idc = 2;
+    assert!(matches!(
+        dpb.mark(&ctx.header(&overflow), &ctx.sps, 200, Poc::default()),
+        Err(Error::Invalid(_))
+    ));
+    // Slot 0 must remain untouched.
+    assert_eq!(dpb.get(0).unwrap().stamp_ns, 100);
+    assert_eq!(dpb.frames().count(), 16);
 }
 
 #[test]

@@ -48,7 +48,7 @@ pub mod work;
 mod tests;
 
 pub use crate::bitstream::{BitReader, Error, Result, unescape};
-pub use controls::{Controls, DecodeMode, SliceView};
+pub use controls::{Controls, DecodeMode, SliceView, StartCode};
 pub use decoder::{H264Decoder, candidate, descriptor};
 pub use dpb::{Dpb, NONE, RefLists};
 pub use poc::{Poc, PocState};
