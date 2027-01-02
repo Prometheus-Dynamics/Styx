@@ -28,6 +28,8 @@ mod codec;
 mod prime;
 #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
 mod sys;
+#[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+mod vaapi;
 
 #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
 mod backend {
@@ -40,9 +42,17 @@ mod backend {
 
     use crate::api;
     use crate::codec::{FfmpegEncoder, descriptor};
+    use crate::vaapi::{
+        FfmpegVaapiDecoder, FfmpegVaapiEncoder, VAAPI_DECODE_CANDIDATES, VAAPI_ENCODE_CANDIDATES,
+        VaapiEncoderConfig, has_render_node,
+    };
 
     pub use crate::codec::{COPY_FROM_FFMPEG, COPY_TO_FFMPEG, FfmpegDecoder};
     pub use crate::prime::{Decoded, PrimeSink};
+    pub use crate::vaapi::{
+        FOURCC_AV01, FOURCC_VP90, VaapiDecodeOutcome, discover_render_nodes, open_vaapi_decoder,
+        open_vaapi_encoder, vaapi_available,
+    };
 
     /// The FFmpeg candidates this backend offers: name, kind, input, output.
     const CANDIDATES: [(&str, CodecKind, FourCc, FourCc); 2] = [
@@ -88,7 +98,8 @@ mod backend {
 
     /// Adds the FFmpeg candidates to `registry`. The libraries are searched in `dirs` (an empty
     /// list searches the system path); a candidate whose libraries are missing says so from its
-    /// constructor and is skipped.
+    /// constructor and is skipped. VA-API candidates are registered only when a
+    /// `/dev/dri/renderD*` node exists on the host (GPU-less hosts skip them cleanly).
     pub fn register_in<M: 'static>(registry: &mut Registry<M>, dirs: &[PathBuf]) {
         for (name, kind, input, output) in CANDIDATES {
             let descriptor: CodecDescriptor = descriptor(kind, input, output, name);
@@ -111,6 +122,34 @@ mod backend {
                 })
             }));
         }
+
+        if !has_render_node() {
+            return;
+        }
+        for (name, kind, input, output) in VAAPI_DECODE_CANDIDATES {
+            let descriptor: CodecDescriptor = descriptor(kind, input, output, name);
+            let dirs = dirs.to_vec();
+            let built = descriptor.clone();
+            registry.register(Candidate::new(descriptor, move || {
+                let api = api::load(&dirs).map_err(CodecError::Unavailable)?;
+                Ok(Implementation::Decoder(Box::new(FfmpegVaapiDecoder::open(
+                    api, built.clone(), None,
+                )?)))
+            }));
+        }
+        for (name, kind, input, output) in VAAPI_ENCODE_CANDIDATES {
+            let descriptor: CodecDescriptor = descriptor(kind, input, output, name);
+            let dirs = dirs.to_vec();
+            let built = descriptor.clone();
+            registry.register(Candidate::new(descriptor, move || {
+                let api = api::load(&dirs).map_err(CodecError::Unavailable)?;
+                Ok(Implementation::Encoder(Box::new(FfmpegVaapiEncoder::new(
+                    api,
+                    built.clone(),
+                    VaapiEncoderConfig::default(),
+                ))))
+            }));
+        }
     }
 
     /// The copy counters of this backend, for tests that assert on copies.
@@ -123,6 +162,10 @@ mod backend {
 pub use api::SUPPORTED;
 #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
 pub use backend::{
-    COPY_FROM_FFMPEG, COPY_TO_FFMPEG, Decoded, FfmpegDecoder, PrimeSink, available, available_in,
-    copy_counters, loaded_versions, open_decoder, register, register_in,
+    COPY_FROM_FFMPEG, COPY_TO_FFMPEG, Decoded, FOURCC_AV01, FOURCC_VP90, FfmpegDecoder, PrimeSink,
+    VaapiDecodeOutcome, available, available_in, copy_counters, discover_render_nodes,
+    loaded_versions, open_decoder, open_vaapi_decoder, open_vaapi_encoder, register, register_in,
+    vaapi_available,
 };
+#[cfg(all(feature = "ffmpeg", target_os = "linux"))]
+pub use vaapi::{FfmpegVaapiDecoder, FfmpegVaapiEncoder, VaapiEncoderConfig};

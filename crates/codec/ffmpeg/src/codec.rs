@@ -25,13 +25,13 @@ use crate::sys::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReceiveStatus {
+pub(crate) enum ReceiveStatus {
     Ready,
     Again,
     Err(c_int),
 }
 
-const fn classify_receive_code(got: c_int) -> ReceiveStatus {
+pub(crate) const fn classify_receive_code(got: c_int) -> ReceiveStatus {
     if got == ERR_EAGAIN {
         ReceiveStatus::Again
     } else if got < 0 {
@@ -43,7 +43,7 @@ const fn classify_receive_code(got: c_int) -> ReceiveStatus {
 
 /// Preserves the FFmpeg `pts` when set and non-negative, falling back to the input lease's
 /// timestamp when `AV_NOPTS_VALUE` or negative.
-const fn resolve_pts(pts: i64, fallback_ns: u64) -> u64 {
+pub(crate) const fn resolve_pts(pts: i64, fallback_ns: u64) -> u64 {
     if pts == AV_NOPTS_VALUE || pts < 0 {
         fallback_ns
     } else {
@@ -193,7 +193,7 @@ impl fmt::Debug for Session {
 ///
 /// `frame` must be a frame whose buffers were allocated by FFmpeg for this geometry: each plane
 /// `i` has at least `rows` rows of `linesize[i]` bytes from `data[i]`.
-unsafe fn copy_into_frame<M>(
+pub(crate) unsafe fn copy_into_frame<M>(
     input: &FrameLease<M>,
     frame: *mut c_void,
     code: FourCc,
@@ -251,7 +251,7 @@ unsafe fn copy_into_frame<M>(
 ///
 /// `frame` must hold a decoded frame of `code` at `width` x `height`, with its plane pointers and
 /// line sizes valid for the geometry of that format.
-unsafe fn copy_out_of_frame<M>(
+pub(crate) unsafe fn copy_out_of_frame<M>(
     frame: *const c_void,
     output: &mut FrameLease<M>,
     code: FourCc,

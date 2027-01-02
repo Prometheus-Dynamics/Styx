@@ -8,5 +8,7 @@ mod absent;
 mod drm_prime;
 #[path = "mjpeg.rs"]
 mod mjpeg;
+#[path = "vaapi.rs"]
+mod vaapi;
 #[path = "versions.rs"]
 mod versions;

@@ -171,6 +171,8 @@ macro_rules! function_table {
 
 function_table!(AvUtil from util {
     avutil_version: fn() -> c_uint;
+    av_buffer_ref: fn(*const c_void) -> *mut c_void;
+    av_buffer_unref: fn(*mut *mut c_void);
     av_frame_alloc: fn() -> *mut c_void;
     av_frame_free: fn(*mut *mut c_void);
     av_frame_get_buffer: fn(*mut c_void, c_int) -> c_int;
@@ -178,6 +180,13 @@ function_table!(AvUtil from util {
     av_frame_move_ref: fn(*mut c_void, *mut c_void);
     av_frame_unref: fn(*mut c_void);
     av_get_pix_fmt: fn(*const c_char) -> c_int;
+    av_hwdevice_find_type_by_name: fn(*const c_char) -> c_int;
+    av_hwdevice_ctx_create: fn(*mut *mut c_void, c_int, *const c_char, *mut c_void, c_int) -> c_int;
+    av_hwframe_ctx_alloc: fn(*mut c_void) -> *mut c_void;
+    av_hwframe_ctx_init: fn(*mut c_void) -> c_int;
+    av_hwframe_get_buffer: fn(*mut c_void, *mut c_void, c_int) -> c_int;
+    av_hwframe_map: fn(*mut c_void, *const c_void, c_int) -> c_int;
+    av_hwframe_transfer_data: fn(*mut c_void, *const c_void, c_int) -> c_int;
     av_opt_set: fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
     av_strerror: fn(c_int, *mut c_char, usize) -> c_int;
 });
@@ -192,6 +201,8 @@ function_table!(AvCodec from codec {
     avcodec_find_encoder_by_name: fn(*const c_char) -> *const c_void;
     avcodec_alloc_context3: fn(*const c_void) -> *mut c_void;
     avcodec_free_context: fn(*mut *mut c_void);
+    avcodec_get_hw_config: fn(*const c_void, c_int) -> *const c_void;
+    avcodec_default_get_format: fn(*mut c_void, *const c_int) -> c_int;
     avcodec_open2: fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int;
     avcodec_send_packet: fn(*mut c_void, *const c_void) -> c_int;
     avcodec_receive_frame: fn(*mut c_void, *mut c_void) -> c_int;
