@@ -31,6 +31,14 @@ pub const BLOCK_NAME: &str = "v4l2-stateless";
 pub const TAG_SETUP: u32 = 1;
 /// The item that says what the job's picture is known by.
 pub const TAG_STAMP: u32 = 2;
+/// Optional item carrying a little-endian `u32` bitmask of source-buffer flags.
+///
+/// Local copy of the constant added in Lemnos `1f990af` (`drivers/m2m-decode/src/stateless.rs`).
+pub const TAG_FLAGS: u32 = 3;
+/// `V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF`: hold the capture buffer across multi-slice requests.
+///
+/// Local copy of the constant added in Lemnos `1f990af` (`backends/linux-sys/src/v4l2/mod.rs`).
+pub const BUF_FLAG_M2M_HOLD_CAPTURE_BUF: u32 = 0x0000_0200;
 /// The lowest tag that is a control id (`V4L2_CTRL_CLASS_USER`).
 pub const FIRST_CONTROL: u32 = 0x0098_0000;
 /// The stamps of one decoder's jobs. A stamp is a whole number of microseconds, in nanoseconds
@@ -59,8 +67,9 @@ pub const SETUP_BYTES: usize = 5 * 4;
 pub const SLOT_SOURCE: u32 = 0;
 /// The reference slot of the picture's first memory plane.
 pub const SLOT_PICTURE: u32 = 1;
-/// Bytes of work one job is given room for. Well above what an IDR slice's controls take.
-pub const WORK_BYTES: usize = 4096;
+/// Bytes of work one job is given room for. Leaves room for scaling matrices and tile/WPP
+/// entry-point offsets alongside slice and decode parameters.
+pub const WORK_BYTES: usize = 8 * 1024;
 
 /// What a job's [`TAG_SETUP`] item says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +127,18 @@ pub struct DoesNotFit;
 /// Writes `job`'s work into `out` and returns its length in bytes. Every reference comes before
 /// the items, as the work layout requires.
 pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
+    build_with_options(out, job, 0, 0)
+}
+
+/// Like [`build`], with an explicit source-buffer byte offset (used for `StartCode::None` when
+/// stripping a leading Annex B start code) and optional [`TAG_FLAGS`] (e.g.
+/// [`BUF_FLAG_M2M_HOLD_CAPTURE_BUF`]; omitted when `0`).
+pub fn build_with_options(
+    out: &mut [u8],
+    job: &Job<'_>,
+    source_offset: u32,
+    flags: u32,
+) -> Result<usize, DoesNotFit> {
     let expected_planes = if job.picture_plane1.is_some() { 2 } else { 1 };
     if job.setup.planes != expected_planes {
         return Err(DoesNotFit);
@@ -126,7 +147,7 @@ pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
     work.reference(BufferRef {
         slot: SLOT_SOURCE,
         buffer: job.source,
-        offset: 0,
+        offset: source_offset,
         length: job.source_len,
     })
     .ok_or(DoesNotFit)?;
@@ -150,6 +171,10 @@ pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
         .ok_or(DoesNotFit)?;
     work.item(TAG_STAMP, &job.stamp_ns.to_le_bytes())
         .ok_or(DoesNotFit)?;
+    if flags != 0 {
+        work.item(TAG_FLAGS, &flags.to_le_bytes())
+            .ok_or(DoesNotFit)?;
+    }
     for (tag, bytes) in job.controls {
         if *tag < FIRST_CONTROL {
             return Err(DoesNotFit);

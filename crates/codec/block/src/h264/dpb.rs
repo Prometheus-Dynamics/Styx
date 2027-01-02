@@ -32,6 +32,9 @@ pub struct RefFrame {
     pub stamp_ns: u64,
     /// `LongTermFrameIdx`, for a long-term frame.
     pub long_term: Option<u32>,
+    /// True for a synthetic "non-existing" placeholder inserted per H.264 8.2.5.2 when
+    /// `gaps_in_frame_num_value_allowed_flag` is set.
+    pub non_existing: bool,
 }
 
 /// The reference picture lists of a slice: per entry, the DPB slot of its reference, or [`NONE`].
@@ -105,7 +108,8 @@ impl Dpb {
     }
 
     /// Checks `frame_num` of a non-IDR picture against `PrevRefFrameNum`. A gap (a frame that
-    /// is missing from the stream) is refused as unsupported: gap filling is not implemented.
+    /// is missing from the stream) is refused as unsupported: call [`Self::fill_frame_num_gap`]
+    /// to insert non-existing placeholder frames when `sps.gaps_allowed` is set.
     pub fn check_frame_num(&self, h: &SliceHeader, sps: &Sps) -> Result<()> {
         if h.is_idr() {
             return Ok(());
@@ -117,6 +121,59 @@ impl Dpb {
         } else {
             Err(Error::Unsupported("a gap in frame_num"))
         }
+    }
+
+    /// Handles a gap in `frame_num` per ITU-T H.264 8.2.5.2.
+    ///
+    /// When `h.frame_num` jumps past `PrevRefFrameNum + 1`:
+    /// - If `sps.gaps_allowed` is false, returns `Err(Error::Unsupported("a gap in frame_num"))`.
+    /// - If `sps.gaps_allowed` is true, inserts `non_existing` placeholder short-term reference
+    ///   frames using sliding-window eviction for each missing `frame_num`, returning how many
+    ///   placeholders were inserted.
+    pub fn fill_frame_num_gap(&mut self, h: &SliceHeader, sps: &Sps) -> Result<u32> {
+        if h.is_idr() {
+            return Ok(0);
+        }
+        let max = sps.max_frame_num();
+        let prev = self.prev_ref_frame_num;
+        let mut unused = (prev + 1) % max;
+        if h.frame_num == prev || h.frame_num == unused {
+            return Ok(0);
+        }
+        if !sps.gaps_allowed {
+            return Err(Error::Unsupported("a gap in frame_num"));
+        }
+        let limit = usize::from(sps.max_num_ref_frames).max(1);
+        let mut inserted = 0u32;
+        while unused != h.frame_num {
+            if inserted >= max {
+                return Err(Error::Invalid("frame_num gap exceeds MaxFrameNum"));
+            }
+            if self.frames().count() >= limit {
+                self.evict_short(unused, max);
+            }
+            let slot = match self.slots.iter().position(Option::is_none) {
+                Some(free) => free,
+                None => {
+                    self.evict_short(unused, max);
+                    self.slots
+                        .iter()
+                        .position(Option::is_none)
+                        .ok_or(Error::Invalid("DPB is full of long-term reference frames"))?
+                }
+            };
+            self.slots[slot] = Some(RefFrame {
+                frame_num: unused,
+                poc: Poc::default(),
+                stamp_ns: 0,
+                long_term: None,
+                non_existing: true,
+            });
+            self.prev_ref_frame_num = unused;
+            unused = (unused + 1) % max;
+            inserted += 1;
+        }
+        Ok(inserted)
     }
 
     /// The picture number of the frame in `slot` for the picture numbered `cur` (`frame_num`
@@ -385,6 +442,7 @@ impl Dpb {
             poc,
             stamp_ns,
             long_term: long,
+            non_existing: false,
         };
         let slot = match self.slots.iter().position(Option::is_none) {
             Some(free) => free,

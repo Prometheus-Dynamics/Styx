@@ -114,15 +114,54 @@ impl StRps {
     }
 }
 
-/// `st_ref_pic_set(stRpsIdx)`. `index` is `stRpsIdx`, `count` is
-/// `num_short_term_ref_pic_sets` and `previous` is the set at `index - 1`
-/// (ignored for set 0). In an SPS the reference set is always `index - 1`,
+/// `st_ref_pic_set(stRpsIdx)`. `index` is `stRpsIdx` and `previous` is the set at
+/// `index - 1` (ignored for set 0). In an SPS the reference set is always `index - 1`,
 /// which is what this takes.
 pub fn parse_st_rps(r: &mut BitReader<'_>, index: u32, previous: &StRps) -> Result<StRps> {
+    let pool = core::slice::from_ref(previous);
+    let (rps, _) = parse_st_rps_with_pool(r, index, pool, index.saturating_add(1), true)?;
+    Ok(rps)
+}
+
+/// Parses `st_ref_pic_set(stRpsIdx)` with access to the full SPS pool of previously parsed
+/// short-term sets, supporting `delta_idx_minus1` when called inline from a slice segment
+/// header (`index == num_sps_st_rps`).
+///
+/// Returns the derived [`StRps`] and `NumDeltaPocs[RefRpsIdx]` (used for
+/// `v4l2_ctrl_hevc_decode_params.num_delta_pocs_of_ref_rps_idx`; `0` when not predicted).
+pub fn parse_st_rps_from_pool(
+    r: &mut BitReader<'_>,
+    index: u32,
+    sps_sets: &[StRps],
+) -> Result<(StRps, u8)> {
+    parse_st_rps_with_pool(r, index, sps_sets, sps_sets.len() as u32, false)
+}
+
+fn parse_st_rps_with_pool(
+    r: &mut BitReader<'_>,
+    index: u32,
+    pool: &[StRps],
+    num_sps_st_rps: u32,
+    single_prev: bool,
+) -> Result<(StRps, u8)> {
     let predicted = index != 0 && r.flag()?;
     let mut set = StRps::default();
+    let mut num_delta_pocs_of_ref_rps_idx = 0u8;
     if predicted {
-        // An SPS's set predicts from the one before it (delta_idx_minus1 is 0).
+        let delta_idx_minus1 = if index == num_sps_st_rps && !single_prev {
+            r.ue_max(index.saturating_sub(1), "delta_idx_minus1")?
+        } else {
+            0
+        };
+        let previous = if single_prev {
+            &pool[0]
+        } else {
+            let ref_rps_idx = index
+                .checked_sub(delta_idx_minus1 + 1)
+                .ok_or(Error::Invalid("delta_idx_minus1"))? as usize;
+            pool.get(ref_rps_idx)
+                .ok_or(Error::Invalid("ref_rps_idx"))?
+        };
         let sign = r.flag()?;
         let abs_minus1 = r.ue_max(0x7fff, "abs_delta_rps_minus1")?;
         // abs_delta_rps_minus1 is at most 2^15 - 1, so this fits.
@@ -141,6 +180,7 @@ pub fn parse_st_rps(r: &mut BitReader<'_>, index: u32, previous: &StRps) -> Resu
             ));
         }
         let n = neg + pos;
+        num_delta_pocs_of_ref_rps_idx = n as u8;
         // One flag pair per picture of the previous set, and one for the set's
         // own picture: up to 33.
         let mut used = [false; 2 * MAX_RPS_PICS + 1];
@@ -233,31 +273,178 @@ pub fn parse_st_rps(r: &mut BitReader<'_>, index: u32, previous: &StRps) -> Resu
             *used = r.flag()?;
         }
     }
-    Ok(set)
+    Ok((set, num_delta_pocs_of_ref_rps_idx))
 }
 
-/// `scaling_list_data()`, read past. The scaling lists themselves are not
-/// kept: a stream that enables them is refused by the slice layer.
-fn skip_scaling_list_data(r: &mut BitReader<'_>) -> Result<()> {
-    for size_id in 0..4u32 {
+/// Up-right diagonal scan order (ITU-T H.265 6.5.3): `out[k] = y * N + x`.
+const fn build_diag_scan<const N: usize, const NN: usize>() -> [u8; NN] {
+    let mut out = [0u8; NN];
+    let mut i = 0usize;
+    let mut diag = 0usize;
+    while diag < 2 * N - 1 {
+        let mut x = if diag < N { 0 } else { diag - (N - 1) };
+        let mut y = if diag < N { diag } else { N - 1 };
+        while x < N {
+            out[i] = (y * N + x) as u8;
+            i += 1;
+            if y == 0 {
+                break;
+            }
+            y -= 1;
+            x += 1;
+        }
+        diag += 1;
+    }
+    out
+}
+
+/// Up-right diagonal scan order for 4x4 scaling lists (H.265 6.5.3).
+pub const DIAG_SCAN_4X4: [u8; 16] = build_diag_scan::<4, 16>();
+/// Up-right diagonal scan order for 8x8/16x16/32x32 scaling lists (H.265 6.5.3).
+pub const DIAG_SCAN_8X8: [u8; 64] = build_diag_scan::<8, 64>();
+
+/// Default 8x8/16x16/32x32 intra scaling list in diagonal scan order (H.265 Table 7-6).
+pub const DEFAULT_8X8_INTRA: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20,
+    21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+    29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+];
+
+/// Default 8x8/16x16/32x32 inter scaling list in diagonal scan order (H.265 Table 7-6).
+pub const DEFAULT_8X8_INTER: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20, 20,
+    20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+    28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+];
+
+/// Maps a 64-entry diagonal-scan list into raster order using [`DIAG_SCAN_8X8`].
+const fn diag_to_raster_8x8(src: [u8; 64]) -> [u8; 64] {
+    let mut dst = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        dst[DIAG_SCAN_8X8[i] as usize] = src[i];
+        i += 1;
+    }
+    dst
+}
+
+/// Parsed HEVC `scaling_list_data()` (ITU-T H.265 7.3.4), stored in raster scan order
+/// matching `v4l2_ctrl_hevc_scaling_matrix`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalingListData {
+    pub scaling_list_4x4: [[u8; 16]; 6],
+    pub scaling_list_8x8: [[u8; 64]; 6],
+    pub scaling_list_16x16: [[u8; 64]; 6],
+    pub scaling_list_32x32: [[u8; 64]; 2],
+    pub dc_coef_16x16: [u8; 6],
+    pub dc_coef_32x32: [u8; 2],
+}
+
+impl Default for ScalingListData {
+    fn default() -> Self {
+        Self::default_h265()
+    }
+}
+
+impl ScalingListData {
+    /// Returns the default H.265 scaling lists (Tables 7-3, 7-4, 7-5, 7-6) in raster scan order.
+    pub const fn default_h265() -> Self {
+        let intra = diag_to_raster_8x8(DEFAULT_8X8_INTRA);
+        let inter = diag_to_raster_8x8(DEFAULT_8X8_INTER);
+        Self {
+            scaling_list_4x4: [[16; 16]; 6],
+            scaling_list_8x8: [intra, intra, intra, inter, inter, inter],
+            scaling_list_16x16: [intra, intra, intra, inter, inter, inter],
+            scaling_list_32x32: [intra, inter],
+            dc_coef_16x16: [16; 6],
+            dc_coef_32x32: [16; 2],
+        }
+    }
+}
+
+/// Parses `scaling_list_data()` (ITU-T H.265 7.3.4) with diagonal-to-raster scan conversion
+/// and Table 7-3/7-4/7-5/7-6 defaults.
+pub fn parse_scaling_list_data(r: &mut BitReader<'_>) -> Result<ScalingListData> {
+    let defaults = ScalingListData::default_h265();
+    let mut out = defaults.clone();
+    for size_id in 0..4usize {
         let step = if size_id == 3 { 3 } else { 1 };
-        let mut matrix_id = 0;
+        let mut matrix_id = 0usize;
         while matrix_id < 6 {
-            if !r.flag()? {
-                r.ue()?; // scaling_list_pred_matrix_id_delta
-            } else {
-                let coef_num = 64.min(1u32 << (4 + (size_id << 1)));
-                if size_id > 1 {
-                    r.se()?; // scaling_list_dc_coef_minus8
+            let pred_mode_flag = r.flag()?;
+            if !pred_mode_flag {
+                let max_delta = (matrix_id / step) as u32;
+                let delta = r.ue_max(max_delta, "scaling_list_pred_matrix_id_delta")?;
+                let ref_matrix_id = matrix_id - (delta as usize) * step;
+                if delta == 0 {
+                    // H.265 7.4.5: refMatrixId == matrixId copies the default scaling list.
+                    match size_id {
+                        0 => out.scaling_list_4x4[matrix_id] = defaults.scaling_list_4x4[matrix_id],
+                        1 => out.scaling_list_8x8[matrix_id] = defaults.scaling_list_8x8[matrix_id],
+                        2 => {
+                            out.scaling_list_16x16[matrix_id] =
+                                defaults.scaling_list_16x16[matrix_id];
+                            out.dc_coef_16x16[matrix_id] = 16;
+                        }
+                        3 => {
+                            let idx = matrix_id / 3;
+                            out.scaling_list_32x32[idx] = defaults.scaling_list_32x32[idx];
+                            out.dc_coef_32x32[idx] = 16;
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match size_id {
+                        0 => out.scaling_list_4x4[matrix_id] = out.scaling_list_4x4[ref_matrix_id],
+                        1 => out.scaling_list_8x8[matrix_id] = out.scaling_list_8x8[ref_matrix_id],
+                        2 => {
+                            out.scaling_list_16x16[matrix_id] =
+                                out.scaling_list_16x16[ref_matrix_id];
+                            out.dc_coef_16x16[matrix_id] = out.dc_coef_16x16[ref_matrix_id];
+                        }
+                        3 => {
+                            let idx = matrix_id / 3;
+                            let ridx = ref_matrix_id / 3;
+                            out.scaling_list_32x32[idx] = out.scaling_list_32x32[ridx];
+                            out.dc_coef_32x32[idx] = out.dc_coef_32x32[ridx];
+                        }
+                        _ => unreachable!(),
+                    }
                 }
-                for _ in 0..coef_num {
-                    r.se()?; // scaling_list_delta_coef
+            } else {
+                let mut next_coef: i32 = 8;
+                let coef_num = 64.min(1usize << (4 + (size_id << 1)));
+                if size_id > 1 {
+                    let dc_minus8 = r.se_range(-7, 247, "scaling_list_dc_coef_minus8")?;
+                    let dc = dc_minus8 + 8;
+                    next_coef = dc;
+                    if size_id == 2 {
+                        out.dc_coef_16x16[matrix_id] = dc as u8;
+                    } else {
+                        out.dc_coef_32x32[matrix_id / 3] = dc as u8;
+                    }
+                }
+                for i in 0..coef_num {
+                    let delta = r.se_range(-128, 127, "scaling_list_delta_coef")?;
+                    next_coef = (next_coef + delta + 256) % 256;
+                    if size_id == 0 {
+                        out.scaling_list_4x4[matrix_id][usize::from(DIAG_SCAN_4X4[i])] =
+                            next_coef as u8;
+                    } else {
+                        let raster = usize::from(DIAG_SCAN_8X8[i]);
+                        match size_id {
+                            1 => out.scaling_list_8x8[matrix_id][raster] = next_coef as u8,
+                            2 => out.scaling_list_16x16[matrix_id][raster] = next_coef as u8,
+                            3 => out.scaling_list_32x32[matrix_id / 3][raster] = next_coef as u8,
+                            _ => unreachable!(),
+                        }
+                    }
                 }
             }
             matrix_id += step;
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// A sequence parameter set (7.3.2.2), as far as the VUI.
@@ -305,8 +492,10 @@ pub struct Sps {
     pub max_transform_hierarchy_depth_intra: u8,
     /// `scaling_list_enabled_flag`.
     pub scaling_list_enabled: bool,
-    /// `sps_scaling_list_data_present_flag` (the lists are read past, not kept).
+    /// `sps_scaling_list_data_present_flag`.
     pub scaling_list_data_present: bool,
+    /// Parsed SPS scaling list data (in raster scan order) when `scaling_list_data_present`.
+    pub scaling_list: Option<Box<ScalingListData>>,
     /// `amp_enabled_flag`.
     pub amp_enabled: bool,
     /// `sample_adaptive_offset_enabled_flag`.
@@ -455,7 +644,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     if sps.scaling_list_enabled {
         sps.scaling_list_data_present = r.flag()?;
         if sps.scaling_list_data_present {
-            skip_scaling_list_data(&mut r)?;
+            sps.scaling_list = Some(Box::new(parse_scaling_list_data(&mut r)?));
         }
     }
     sps.amp_enabled = r.flag()?;
@@ -500,7 +689,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
 
 /// A picture parameter set (7.3.2.3). The range, multilayer and 3D extensions
 /// are not read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pps {
     /// `pps_pic_parameter_set_id` (0 to 63).
     pub id: u8,
@@ -570,8 +759,10 @@ pub struct Pps {
     pub beta_offset_div2: i8,
     /// `pps_tc_offset_div2`.
     pub tc_offset_div2: i8,
-    /// `pps_scaling_list_data_present_flag` (the lists are read past, not kept).
+    /// `pps_scaling_list_data_present_flag`.
     pub scaling_list_data_present: bool,
+    /// Parsed PPS scaling list data (in raster scan order), overriding SPS scaling lists.
+    pub scaling_list: Option<Box<ScalingListData>>,
     /// `lists_modification_present_flag`.
     pub lists_modification_present: bool,
     /// `log2_parallel_merge_level_minus2`.
@@ -643,7 +834,7 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
     }
     p.scaling_list_data_present = r.flag()?;
     if p.scaling_list_data_present {
-        skip_scaling_list_data(&mut r)?;
+        p.scaling_list = Some(Box::new(parse_scaling_list_data(&mut r)?));
     }
     p.lists_modification_present = r.flag()?;
     p.log2_parallel_merge_level_minus2 = r.ue_max(0xff, "log2_parallel_merge_level_minus2")? as u8;

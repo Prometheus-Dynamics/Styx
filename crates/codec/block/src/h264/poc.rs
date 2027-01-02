@@ -191,3 +191,59 @@ impl PocState {
         }
     }
 }
+
+/// Optional POC-ordered display reorder queue for decoded frames.
+///
+/// Frames are pushed in decoding order with their `PicOrderCnt` and drained in ascending POC
+/// order once more than `max_num_reorder_frames` pictures are buffered (or on [`Self::flush`]).
+#[derive(Clone, Debug)]
+pub struct DisplayOrder<T> {
+    items: Vec<(i32, T)>,
+}
+
+impl<T> Default for DisplayOrder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> DisplayOrder<T> {
+    /// Creates an empty display-order buffer.
+    pub const fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Number of pictures currently waiting to be emitted.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Inserts a decoded picture with its `PicOrderCnt`.
+    pub fn push(&mut self, poc: i32, item: T) {
+        let pos = self
+            .items
+            .iter()
+            .position(|(p, _)| *p > poc)
+            .unwrap_or(self.items.len());
+        self.items.insert(pos, (poc, item));
+    }
+
+    /// Removes and returns the lowest-POC picture when `len() > max_num_reorder_frames`.
+    pub fn pop_ready(&mut self, max_num_reorder_frames: usize) -> Option<(i32, T)> {
+        if self.items.len() > max_num_reorder_frames {
+            Some(self.items.remove(0))
+        } else {
+            None
+        }
+    }
+
+    /// Drains all buffered pictures in ascending POC order (e.g. at IDR or end of stream).
+    pub fn flush(&mut self) -> Vec<(i32, T)> {
+        std::mem::take(&mut self.items)
+    }
+}

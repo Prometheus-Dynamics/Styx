@@ -165,7 +165,7 @@ fn the_idr_slice_header_points_at_its_data() {
 }
 
 #[test]
-fn a_slice_of_a_non_idr_picture_is_refused() {
+fn a_non_vcl_nal_unit_is_refused() {
     let sps = Sps {
         width: 64,
         height: 64,
@@ -173,10 +173,13 @@ fn a_slice_of_a_non_idr_picture_is_refused() {
     };
     let pps = Pps::default();
     let data = [0u8; 8];
+    // Non-VCL unit types (e.g. AUD = 35) are refused as unsupported.
     assert!(matches!(
-        parse_slice_header(&data, 1, &sps, &pps),
+        parse_slice_header(&data, 35, &sps, &pps),
         Err(Error::Unsupported(_))
     ));
+    // VCL TRAIL_R (1) is now accepted by the dispatcher, though zeroed bytes are invalid.
+    assert!(parse_slice_header(&data, 1, &sps, &pps).is_err());
 }
 
 #[test]
@@ -580,4 +583,342 @@ fn parse_sps_retains_short_and_long_term_rps_entries() {
     assert_eq!(sps.num_long_term_ref_pics_sps, 2);
     assert_eq!(&sps.lt_ref_pic_poc_lsb_sps[..2], &[0x12, 0x34]);
     assert_eq!(&sps.used_by_curr_pic_lt_sps[..2], &[true, false]);
+}
+
+#[test]
+fn scaling_list_data_parses_defaults_copy_and_explicit_diag_to_raster() {
+    let mut w = Writer::default();
+    // size_id = 0 (4x4):
+    // matrix 0: explicit, constant value 20 (next_coef starts at 8 -> first delta +12, rest 0)
+    w.u(1, 1).se(12);
+    for _ in 1..16 {
+        w.se(0);
+    }
+    // matrix 1: copy from matrix 0 (pred_mode=0, delta=1)
+    w.u(1, 0).ue(1);
+    // matrices 2..6: default (pred_mode=0, delta=0)
+    for _ in 2..6 {
+        w.u(1, 0).ue(0);
+    }
+    // size_id = 1 (8x8):
+    // matrix 0: explicit with diag[0]=16, diag[1]=32, rest 32
+    w.u(1, 1).se(8).se(16);
+    for _ in 2..64 {
+        w.se(0);
+    }
+    // matrices 1..6: default
+    for _ in 1..6 {
+        w.u(1, 0).ue(0);
+    }
+    // size_id = 2 (16x16):
+    // matrix 0: explicit DC=24 (dc_minus8=16), first delta=0 (so diag[0]=24), diag[1]=40 (delta=+16), rest 40
+    w.u(1, 1).se(16).se(0).se(16);
+    for _ in 2..64 {
+        w.se(0);
+    }
+    // matrices 1..6: default
+    for _ in 1..6 {
+        w.u(1, 0).ue(0);
+    }
+    // size_id = 3 (32x32): matrix 0 (intra) & matrix 3 (inter) default
+    w.u(1, 0).ue(0);
+    w.u(1, 0).ue(0);
+
+    let data = w.bytes();
+    let mut r = BitReader::new(&data);
+    let parsed = parse_scaling_list_data(&mut r).unwrap();
+
+    assert_eq!(parsed.scaling_list_4x4[0], [20; 16]);
+    assert_eq!(parsed.scaling_list_4x4[1], [20; 16]);
+    assert_eq!(parsed.scaling_list_4x4[2], [16; 16]);
+
+    // In 8x8 diag scan: index 0 -> raster 0 (0,0), index 1 -> raster 8 (0,1).
+    assert_eq!(parsed.scaling_list_8x8[0][0], 16);
+    assert_eq!(parsed.scaling_list_8x8[0][8], 32);
+    // Matrix 1 uses Table 7-6 intra default mapped to raster.
+    assert_eq!(parsed.scaling_list_8x8[1][0], 16);
+    assert_eq!(parsed.scaling_list_8x8[1][63], 115);
+
+    // 16x16 DC coefficient & diag->raster mapping.
+    assert_eq!(parsed.dc_coef_16x16[0], 24);
+    assert_eq!(parsed.scaling_list_16x16[0][0], 24);
+    assert_eq!(parsed.scaling_list_16x16[0][8], 40);
+    assert_eq!(parsed.dc_coef_16x16[1], 16);
+    assert_eq!(parsed.scaling_list_16x16[1][63], 115);
+
+    // 32x32 defaults (intra/inter).
+    assert_eq!(parsed.dc_coef_32x32, [16, 16]);
+    assert_eq!(parsed.scaling_list_32x32[0][63], 115);
+    assert_eq!(parsed.scaling_list_32x32[1][63], 91);
+
+    // PPS scaling list overrides SPS scaling list in controls::scaling_matrix_control.
+    let mut sps = Sps {
+        scaling_list_enabled: true,
+        scaling_list_data_present: true,
+        scaling_list: Some(Box::new(ScalingListData::default_h265())),
+        ..Sps::default()
+    };
+    let pps_none = Pps::default();
+    let sc_sps = controls::scaling_matrix_control(&sps, &pps_none).unwrap();
+    assert_eq!(sc_sps.scaling_list_4x4[0], [16; 16]);
+
+    let pps_override = Pps {
+        scaling_list_data_present: true,
+        scaling_list: Some(Box::new(parsed)),
+        ..Pps::default()
+    };
+    let sc_pps = controls::scaling_matrix_control(&sps, &pps_override).unwrap();
+    assert_eq!(sc_pps.scaling_list_4x4[0], [20; 16]);
+
+    sps.scaling_list_enabled = false;
+    assert!(controls::scaling_matrix_control(&sps, &pps_override).is_none());
+}
+
+#[test]
+fn p_and_b_slice_headers_parse_rps_lists_weights_and_entry_points() {
+    let mut sps = Sps {
+        width: 128,
+        height: 128,
+        chroma_format_idc: 1,
+        log2_max_poc_lsb_minus4: 4, // 8-bit POC LSB
+        log2_min_cb_minus3: 0,
+        log2_diff_max_min_cb: 3, // CTB 64 -> 2x2 = 4 CTBs (2 address bits)
+        sao_enabled: true,
+        temporal_mvp_enabled: true,
+        long_term_ref_pics_present: true,
+        num_short_term_ref_pic_sets: 1,
+        num_long_term_ref_pics_sps: 1,
+        ..Sps::default()
+    };
+    let mut rps0 = StRps {
+        num_negative: 1,
+        num_positive: 1,
+        ..StRps::default()
+    };
+    rps0.delta_poc_s0[0] = -2;
+    rps0.used_s0[0] = true;
+    rps0.delta_poc_s1[0] = 2;
+    rps0.used_s1[0] = true;
+    sps.st_rps.push(rps0);
+    sps.lt_ref_pic_poc_lsb_sps[0] = 0x10;
+    sps.used_by_curr_pic_lt_sps[0] = true;
+
+    let pps = Pps {
+        dependent_slice_segments_enabled: true,
+        cabac_init_present: true,
+        lists_modification_present: true,
+        weighted_pred: true,
+        weighted_bipred: true,
+        tiles_enabled: true,
+        deblocking_filter_override_enabled: true,
+        loop_filter_across_slices: true,
+        ..Pps::default()
+    };
+
+    // Build a B slice (TRAIL_R = 1) using inline predicted ST RPS (delta_idx_minus1 = 0),
+    // 1 LT ref from SPS, ref_idx override, list mod, mvd_l1_zero, cabac_init, collocated,
+    // pred_weight_table, merge cand, and 2 tile entry points.
+    let mut w = Writer::default();
+    w.u(16, (u64::from(TRAIL_R) << 9) | 1); // NAL header: TRAIL_R, tid=0
+    w.u(1, 1); // first_slice_segment_in_pic_flag
+    w.ue(0); // pps_id
+    w.ue(SLICE_B); // slice_type = B
+    w.u(8, 0x24); // slice_pic_order_cnt_lsb = 0x24
+    // Inline ST RPS (short_term_ref_pic_set_sps_flag = 0)
+    w.u(1, 0);
+    let st_start = w.bits.len();
+    // inter_ref_pic_set_prediction_flag = 1, delta_idx_minus1 = 0
+    w.u(1, 1).ue(0);
+    // delta_rps_sign = 0 (+), abs_delta_rps_minus1 = 0 (+1)
+    w.u(1, 0).ue(0);
+    // 3 flag pairs (neg[0], pos[0], curr): all used = 1
+    w.u(1, 1).u(1, 1).u(1, 1);
+    let st_bits = (w.bits.len() - st_start) as u16;
+    // Long-term RPS
+    let lt_start = w.bits.len();
+    w.ue(1); // num_long_term_sps = 1
+    w.ue(0); // num_long_term_pics = 0
+    w.u(1, 1).ue(2); // delta_poc_msb_present_flag = 1, cycle = 2
+    let lt_bits = (w.bits.len() - lt_start) as u16;
+    w.u(1, 1); // slice_temporal_mvp_enabled_flag
+    w.u(1, 1).u(1, 0); // sao_luma = 1, sao_chroma = 0
+    // num_ref_idx_active_override = 1: l0=2 (minus1=1), l1=2 (minus1=1)
+    w.u(1, 1).ue(1).ue(1);
+    // num_pic_total_curr = 2 (neg: empty, pos: +1 and +3) + 1 (lt) = 3 -> entry_bits = 2
+    w.u(1, 1).u(2, 2).u(2, 0); // mod l0: [2, 0]
+    w.u(1, 0); // mod l1: 0
+    w.u(1, 1); // mvd_l1_zero_flag
+    w.u(1, 1); // cabac_init_flag
+    w.u(1, 0); // collocated_from_l0_flag = 0 (from L1)
+    w.ue(1); // collocated_ref_idx = 1
+    // pred_weight_table: luma_denom=3, delta_chroma_denom=0
+    w.ue(3).se(0);
+    // L0 flags: luma [1, 0], chroma [0, 0]
+    w.u(1, 1).u(1, 0).u(1, 0).u(1, 0);
+    // L0 entry 0: delta_luma_weight = 2, luma_offset = -3
+    w.se(2).se(-3);
+    // L1 flags: luma [0, 1], chroma [0, 0]
+    w.u(1, 0).u(1, 1).u(1, 0).u(1, 0);
+    // L1 entry 1: delta_luma_weight = -1, luma_offset = 4
+    w.se(-1).se(4);
+    w.ue(2); // five_minus_max_num_merge_cand = 2
+    w.se(-4); // slice_qp_delta
+    w.u(1, 0); // deblocking_filter_override_flag
+    w.u(1, 1); // loop_filter_across_slices
+    // Entry point offsets: count = 2, offset_len_minus1 = 7 (8-bit)
+    w.ue(2).ue(7).u(8, 0x11).u(8, 0x22);
+    // byte_alignment()
+    w.u(1, 1);
+    while w.bits.len() % 8 != 0 {
+        w.u(1, 0);
+    }
+    w.u(8, 0xab); // slice payload byte
+
+    let rbsp = w.bytes();
+    assert_eq!(peek_pps_id(&rbsp, TRAIL_R).unwrap(), 0);
+    let h = parse_slice_header(&rbsp, TRAIL_R, &sps, &pps).unwrap();
+    assert_eq!(h.slice_type, SLICE_B);
+    assert_eq!(h.poc_lsb, 0x24);
+    assert_eq!(h.short_term_ref_pic_set_size, st_bits);
+    assert_eq!(h.num_delta_pocs_of_ref_rps_idx, 2);
+    assert_eq!(h.long_term_ref_pic_set_size, lt_bits);
+    assert_eq!(h.num_long_term_sps, 1);
+    assert_eq!(h.poc_lsb_lt[0], 0x10);
+    assert_eq!(h.delta_poc_msb_cycle_lt[0], 2);
+    assert!(h.temporal_mvp_enabled);
+    assert!(h.sao_luma && !h.sao_chroma);
+    assert_eq!((h.num_ref_idx_l0_active, h.num_ref_idx_l1_active), (2, 2));
+    assert!(h.ref_pic_list_modification_flag_l0);
+    assert_eq!(&h.list_entry_l0[..2], &[2, 0]);
+    assert!(h.mvd_l1_zero);
+    assert!(h.cabac_init);
+    assert!(!h.collocated_from_l0);
+    assert_eq!(h.collocated_ref_idx, 1);
+    let wt = h.pred_weight_table.unwrap();
+    assert_eq!(wt.luma_log2_weight_denom, 3);
+    assert_eq!(wt.delta_luma_weight_l0[0], 2);
+    assert_eq!(wt.luma_offset_l0[0], -3);
+    assert_eq!(wt.delta_luma_weight_l1[1], -1);
+    assert_eq!(wt.luma_offset_l1[1], 4);
+    assert_eq!(h.five_minus_max_num_merge_cand, 2);
+    assert_eq!(h.qp_delta, -4);
+    assert_eq!(h.num_entry_point_offsets, 2);
+    assert_eq!(h.entry_point_offset_minus1, vec![0x11, 0x22]);
+    assert_eq!(controls::entry_point_offsets_bytes(&h), [0x12, 0, 0, 0, 0x23, 0, 0, 0]);
+    assert_eq!(rbsp[h.data_offset], 0xab);
+
+    // Dependent slice inherits independent fields and parses its own entry points.
+    let mut dw = Writer::default();
+    dw.u(16, (u64::from(TRAIL_R) << 9) | 1);
+    dw.u(1, 0); // first_slice_segment_in_pic = 0
+    dw.ue(0); // pps_id
+    dw.u(1, 1); // dependent = 1
+    dw.u(2, 1); // segment_address = 1
+    dw.ue(1).ue(7).u(8, 0x33);
+    dw.u(1, 1);
+    while dw.bits.len() % 8 != 0 {
+        dw.u(1, 0);
+    }
+    let dep = parse_slice_header_with_prev(&dw.bytes(), TRAIL_R, &sps, &pps, Some(&h)).unwrap();
+    assert!(dep.dependent);
+    assert_eq!(dep.segment_address, 1);
+    assert_eq!(dep.slice_type, SLICE_B);
+    assert_eq!(dep.poc_lsb, 0x24);
+    assert_eq!(dep.qp_delta, -4);
+    assert_eq!(dep.entry_point_offset_minus1, vec![0x33]);
+    assert!(parse_slice_header(&dw.bytes(), TRAIL_R, &sps, &pps).is_err());
+}
+
+#[test]
+fn driver_profile_control_matrices_match_spec() {
+    let rkv = DriverProfile::rkvdec();
+    assert_eq!(rkv.decode_mode, DecodeMode::FrameBased);
+    assert_eq!(rkv.start_code, StartCode::AnnexB);
+    assert!(!rkv.send_slice_params);
+    assert!(!rkv.send_entry_point_offsets);
+    assert!(!rkv.hold_capture_buf);
+    assert_eq!(DriverProfile::hantro(), rkv);
+
+    let rpi = DriverProfile::rpi_hevc_dec();
+    assert_eq!(rpi.decode_mode, DecodeMode::SliceBased);
+    assert_eq!(rpi.start_code, StartCode::None);
+    assert!(rpi.send_slice_params);
+    assert!(rpi.send_entry_point_offsets);
+    assert!(rpi.hold_capture_buf);
+
+    let ced = DriverProfile::sunxi_cedrus();
+    assert_eq!(ced.decode_mode, DecodeMode::SliceBased);
+    assert_eq!(ced.start_code, StartCode::None);
+    assert!(ced.send_slice_params);
+    assert!(!ced.send_entry_point_offsets);
+    assert!(ced.hold_capture_buf);
+}
+
+#[test]
+fn hevc_decoder_multi_sps_pps_and_driver_profiles_work() {
+    use crate::decoder::Session;
+    use crate::work::{TAG_FLAGS, BUF_FLAG_M2M_HOLD_CAPTURE_BUF};
+    use lemnos_contract_codec_block::work::Work;
+    use lemnos_linux_sys::v4l2::hevc as sys;
+    use std::sync::{Arc, Mutex};
+    use styx_codec_api::{Decoder, FourCc};
+    use styx_format::{MediaFormat, Resolution};
+    use styx_frame::{BufferSize, FrameEntry, FramePool, Layouts, PlaneLayout, packed_layouts};
+
+    struct Cap(Arc<Mutex<Vec<Vec<(u32, Vec<u8>)>>>>);
+    impl Session for Cap {
+        fn run(&mut self, work: &[u8]) -> std::result::Result<u32, styx_codec_api::CodecError> {
+            let w = Work::parse(work).unwrap();
+            let items = w.items().map(|(t, b)| (t, b.to_vec())).collect();
+            self.0.lock().unwrap().push(items);
+            Ok(0)
+        }
+    }
+
+    let jobs = Arc::new(Mutex::new(Vec::new()));
+    let jobs_c = jobs.clone();
+    let mut dec = crate::decoder::HevcDecoder::new(move || Ok(Box::new(Cap(jobs_c.clone()))));
+    dec.set_parameter_sets(IDR_STREAM).unwrap();
+    assert!(dec.sps(0).is_some());
+    assert!(dec.pps(0).is_some());
+
+    // Build an IDR slice AU from fixture.
+    let idr_nal = nal_units(IDR_STREAM).find(|n| n.unit_type == 19).unwrap();
+    let mut au = vec![0, 0, 1];
+    au.extend_from_slice(idr_nal.raw);
+    let pool = FramePool::<()>::host(4, BufferSize::new(128 * 1024, 0)).unwrap();
+    let in_fmt = MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(320, 240).unwrap());
+    let in_layout = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).unwrap();
+    let mut input = pool.acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layout)).unwrap();
+    input.write().unwrap().bytes()[..au.len()].copy_from_slice(&au);
+    let out_fmt = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(320, 240).unwrap());
+    let out_layout = packed_layouts(FourCc::NV12, 320, 240, None, None).unwrap();
+    let mut output = pool.acquire_at(1, FrameEntry::new(1, 0, out_fmt, out_layout)).unwrap();
+
+    // rkvdec profile omits CID_SLICE_PARAMS and CID_ENTRY_POINT_OFFSETS.
+    dec.set_driver_profile(DriverProfile::rkvdec());
+    dec.decode(&input, &mut output).unwrap();
+    {
+        let g = jobs.lock().unwrap();
+        let tags: Vec<u32> = g[0].iter().map(|(t, _)| *t).collect();
+        assert!(tags.contains(&sys::CID_SPS));
+        assert!(tags.contains(&sys::CID_PPS));
+        assert!(tags.contains(&sys::CID_DECODE_PARAMS));
+        assert!(!tags.contains(&sys::CID_SLICE_PARAMS));
+        assert!(!tags.contains(&controls::CID_ENTRY_POINT_OFFSETS));
+        assert!(!tags.contains(&TAG_FLAGS));
+    }
+
+    // rpi-hevc-dec emits SLICE_PARAMS + HOLD_CAPTURE_BUF on non-last slices, clears on last.
+    dec.set_driver_profile(DriverProfile::rpi_hevc_dec());
+    dec.decode_slice(&input, &mut output, true).unwrap();
+    dec.decode_slice(&input, &mut output, false).unwrap();
+    {
+        let g = jobs.lock().unwrap();
+        let j1_tags: Vec<u32> = g[1].iter().map(|(t, _)| *t).collect();
+        assert!(j1_tags.contains(&sys::CID_SLICE_PARAMS));
+        let f1 = g[1].iter().find(|(t, _)| *t == TAG_FLAGS).map(|(_, b)| b.as_slice());
+        assert_eq!(f1, Some(BUF_FLAG_M2M_HOLD_CAPTURE_BUF.to_le_bytes().as_slice()));
+        assert!(g[2].iter().all(|(t, _)| *t != TAG_FLAGS));
+    }
 }

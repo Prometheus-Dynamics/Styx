@@ -18,6 +18,135 @@ use std::io;
 use crate::hevc;
 use lemnos_linux_sys::v4l2::hevc as sys;
 
+/// Local copies of constants added in Lemnos `889e1e8` (`backends/linux-sys/src/v4l2/hevc.rs`).
+pub const CID_ENTRY_POINT_OFFSETS: u32 = 0x00a4_0a97;
+pub const CID_EXT_SPS_ST_RPS: u32 = 0x00a4_0a98;
+pub const CID_EXT_SPS_LT_RPS: u32 = 0x00a4_0a99;
+pub const SLICE_TYPE_B: u8 = 0;
+pub const SLICE_TYPE_P: u8 = 1;
+pub const SLICE_TYPE_I: u8 = 2;
+
+/// Local copies of `V4L2_HEVC_SLICE_PARAMS_FLAG_*` added in Lemnos `889e1e8`.
+pub mod slice_flags {
+    pub const TEMPORAL_MVP_ENABLED: u64 = 1 << 2;
+    pub const MVD_L1_ZERO: u64 = 1 << 3;
+    pub const CABAC_INIT: u64 = 1 << 4;
+    pub const COLLOCATED_FROM_L0: u64 = 1 << 5;
+    pub const USE_INTEGER_MV: u64 = 1 << 6;
+}
+
+/// Stateless HEVC decode mode (`V4L2_CID_STATELESS_HEVC_DECODE_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeMode {
+    /// One slice per request (`V4L2_STATELESS_HEVC_DECODE_MODE_SLICE_BASED`).
+    SliceBased,
+    /// One full frame per request (`V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED`).
+    #[default]
+    FrameBased,
+}
+
+impl DecodeMode {
+    pub const fn cid_value(self) -> i32 {
+        match self {
+            Self::SliceBased => sys::DECODE_MODE_SLICE_BASED,
+            Self::FrameBased => sys::DECODE_MODE_FRAME_BASED,
+        }
+    }
+}
+
+/// Stateless HEVC start-code mode (`V4L2_CID_STATELESS_HEVC_START_CODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartCode {
+    /// No Annex B start code (`V4L2_STATELESS_HEVC_START_CODE_NONE`).
+    None,
+    /// Annex B `00 00 01` start code (`V4L2_STATELESS_HEVC_START_CODE_ANNEX_B`).
+    #[default]
+    AnnexB,
+}
+
+impl StartCode {
+    pub const fn prefix_len(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::AnnexB => START_CODE_LEN,
+        }
+    }
+
+    pub const fn cid_value(self) -> i32 {
+        match self {
+            Self::None => sys::START_CODE_NONE,
+            Self::AnnexB => sys::START_CODE_ANNEX_B,
+        }
+    }
+}
+
+/// Driver-specific HEVC stateless control matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverProfile {
+    pub decode_mode: DecodeMode,
+    pub start_code: StartCode,
+    pub send_slice_params: bool,
+    pub send_entry_point_offsets: bool,
+    pub hold_capture_buf: bool,
+}
+
+impl Default for DriverProfile {
+    /// Default profile preserves backward compatibility with existing IDR frame tests
+    /// (`FrameBased` + `AnnexB` + `CID_SLICE_PARAMS`). Use [`Self::rkvdec`], [`Self::hantro`],
+    /// [`Self::rpi_hevc_dec`], or [`Self::sunxi_cedrus`] to select an exact hardware driver matrix.
+    fn default() -> Self {
+        Self {
+            decode_mode: DecodeMode::FrameBased,
+            start_code: StartCode::AnnexB,
+            send_slice_params: true,
+            send_entry_point_offsets: false,
+            hold_capture_buf: false,
+        }
+    }
+}
+
+impl DriverProfile {
+    /// Rockchip `rkvdec`: `FrameBased` + `AnnexB`, no `CID_SLICE_PARAMS` or `CID_ENTRY_POINT_OFFSETS`.
+    pub const fn rkvdec() -> Self {
+        Self {
+            decode_mode: DecodeMode::FrameBased,
+            start_code: StartCode::AnnexB,
+            send_slice_params: false,
+            send_entry_point_offsets: false,
+            hold_capture_buf: false,
+        }
+    }
+
+    /// Hantro G2: `FrameBased` + `AnnexB`, no `CID_SLICE_PARAMS` or `CID_ENTRY_POINT_OFFSETS`.
+    pub const fn hantro() -> Self {
+        Self::rkvdec()
+    }
+
+    /// Raspberry Pi `rpi-hevc-dec`: `SliceBased` + `None`, with `CID_SLICE_PARAMS`,
+    /// `CID_ENTRY_POINT_OFFSETS`, and `HOLD_CAPTURE_BUF` on non-last slices.
+    pub const fn rpi_hevc_dec() -> Self {
+        Self {
+            decode_mode: DecodeMode::SliceBased,
+            start_code: StartCode::None,
+            send_slice_params: true,
+            send_entry_point_offsets: true,
+            hold_capture_buf: true,
+        }
+    }
+
+    /// Allwinner `sunxi-cedrus`: `SliceBased` + `None`, with `CID_SLICE_PARAMS` and
+    /// `HOLD_CAPTURE_BUF` on non-last slices.
+    pub const fn sunxi_cedrus() -> Self {
+        Self {
+            decode_mode: DecodeMode::SliceBased,
+            start_code: StartCode::None,
+            send_slice_params: true,
+            send_entry_point_offsets: false,
+            hold_capture_buf: true,
+        }
+    }
+}
+
 /// The length of an Annex B start code (`00 00 01`), in front of a NAL unit in
 /// the buffer.
 pub const START_CODE_LEN: usize = 3;
@@ -87,12 +216,9 @@ pub fn sps_control(s: &hevc::Sps) -> io::Result<sys::Sps> {
 }
 
 /// `V4L2_CID_STATELESS_HEVC_PPS` for `p`. Fails when a tile size does not fit
-/// the control's byte fields, or a scaling list is present (not converted).
+/// the control's byte fields.
 pub fn pps_control(p: &hevc::Pps) -> io::Result<sys::Pps> {
     use sys::pps_flags as f;
-    if p.scaling_list_data_present {
-        return Err(invalid("a PPS with scaling lists"));
-    }
     let mut flags = 0;
     let mut set = |on: bool, bit: u64| {
         if on {
@@ -184,6 +310,129 @@ pub struct IdrSlice {
     pub decode: sys::DecodeParams,
 }
 
+/// Resolves the effective `V4L2_CID_STATELESS_HEVC_SCALING_MATRIX` for `(sps, pps)` (PPS
+/// overrides SPS; defaults per H.265 Tables 7-3/4/5/6 when `scaling_list_enabled` is true and
+/// neither parameter set carries explicit data).
+pub fn scaling_matrix_control(sps: &hevc::Sps, pps: &hevc::Pps) -> Option<sys::ScalingMatrix> {
+    if !sps.scaling_list_enabled {
+        return None;
+    }
+    let defaults = hevc::ScalingListData::default_h265();
+    let data = pps
+        .scaling_list
+        .as_deref()
+        .or(sps.scaling_list.as_deref())
+        .unwrap_or(&defaults);
+    Some(sys::ScalingMatrix {
+        scaling_list_4x4: data.scaling_list_4x4,
+        scaling_list_8x8: data.scaling_list_8x8,
+        scaling_list_16x16: data.scaling_list_16x16,
+        scaling_list_32x32: data.scaling_list_32x32,
+        scaling_list_dc_coef_16x16: data.dc_coef_16x16,
+        scaling_list_dc_coef_32x32: data.dc_coef_32x32,
+    })
+}
+
+/// Encodes `entry_point_offset_minus1[]` as little-endian `u32` values for
+/// `CID_ENTRY_POINT_OFFSETS` (`entry_point_offset_minus1 + 1` per V4L2 specification, saturating
+/// at `u32::MAX` only if a raw 32-bit offset were maximal).
+pub fn entry_point_offsets_bytes(header: &hevc::SliceHeader) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.entry_point_offset_minus1.len() * 4);
+    for &minus1 in &header.entry_point_offset_minus1 {
+        out.extend_from_slice(&minus1.saturating_add(1).to_le_bytes());
+    }
+    out
+}
+
+/// Builds `V4L2_CID_STATELESS_HEVC_SLICE_PARAMS` for any I/P/B slice segment.
+pub fn slice_control(
+    header: &hevc::SliceHeader,
+    raw: &[u8],
+    unit_type: u8,
+    temporal_id_plus1: u8,
+    buffer_len: usize,
+    start_code: StartCode,
+    poc: i32,
+    ref_idx_l0: [u8; 16],
+    ref_idx_l1: [u8; 16],
+) -> io::Result<sys::SliceParams> {
+    use sys::slice_flags as f;
+    if !hevc::is_vcl(unit_type) {
+        return Err(invalid("not a VCL slice NAL unit"));
+    }
+    let data_at =
+        hevc::raw_index(raw, header.data_offset).ok_or_else(|| invalid("slice data offset"))?;
+    let mut flags = 0u64;
+    if header.sao_luma {
+        flags |= f::SAO_LUMA;
+    }
+    if header.sao_chroma {
+        flags |= f::SAO_CHROMA;
+    }
+    if header.temporal_mvp_enabled {
+        flags |= slice_flags::TEMPORAL_MVP_ENABLED;
+    }
+    if header.mvd_l1_zero {
+        flags |= slice_flags::MVD_L1_ZERO;
+    }
+    if header.cabac_init {
+        flags |= slice_flags::CABAC_INIT;
+    }
+    if header.collocated_from_l0 {
+        flags |= slice_flags::COLLOCATED_FROM_L0;
+    }
+    if header.deblocking_disabled {
+        flags |= f::DEBLOCKING_FILTER_DISABLED;
+    }
+    if header.loop_filter_across_slices {
+        flags |= f::LOOP_FILTER_ACROSS_SLICES_ENABLED;
+    }
+    if header.dependent {
+        flags |= f::DEPENDENT_SLICE_SEGMENT;
+    }
+    let data_byte_offset = start_code.prefix_len() + data_at;
+    let bit_size = buffer_len
+        .checked_sub(data_byte_offset)
+        .ok_or_else(|| invalid("slice data offset past the buffer"))?
+        .checked_mul(8)
+        .and_then(|bits| u32::try_from(bits).ok())
+        .ok_or_else(|| invalid("buffer size"))?;
+    let slice_type = match header.slice_type {
+        hevc::SLICE_B => SLICE_TYPE_B,
+        hevc::SLICE_P => SLICE_TYPE_P,
+        hevc::SLICE_I => SLICE_TYPE_I,
+        _ => return Err(invalid("slice_type")),
+    };
+    Ok(sys::SliceParams {
+        bit_size,
+        data_byte_offset: u32::try_from(data_byte_offset)
+            .map_err(|_| invalid("slice data offset"))?,
+        num_entry_point_offsets: header.num_entry_point_offsets,
+        nal_unit_type: unit_type,
+        nuh_temporal_id_plus1: temporal_id_plus1,
+        slice_type,
+        colour_plane_id: header.colour_plane_id,
+        slice_pic_order_cnt: poc,
+        num_ref_idx_l0_active_minus1: header.num_ref_idx_l0_active.saturating_sub(1),
+        num_ref_idx_l1_active_minus1: header.num_ref_idx_l1_active.saturating_sub(1),
+        collocated_ref_idx: header.collocated_ref_idx,
+        five_minus_max_num_merge_cand: header.five_minus_max_num_merge_cand,
+        slice_qp_delta: narrow_i8(header.qp_delta, "slice_qp_delta")?,
+        slice_cb_qp_offset: narrow_i8(header.cb_qp_offset, "slice_cb_qp_offset")?,
+        slice_cr_qp_offset: narrow_i8(header.cr_qp_offset, "slice_cr_qp_offset")?,
+        slice_beta_offset_div2: narrow_i8(header.beta_offset_div2, "slice_beta_offset_div2")?,
+        slice_tc_offset_div2: narrow_i8(header.tc_offset_div2, "slice_tc_offset_div2")?,
+        slice_segment_addr: header.segment_address,
+        ref_idx_l0,
+        ref_idx_l1,
+        short_term_ref_pic_set_size: header.short_term_ref_pic_set_size,
+        long_term_ref_pic_set_size: header.long_term_ref_pic_set_size,
+        pred_weight_table: header.pred_weight_table.unwrap_or_default(),
+        flags,
+        ..sys::SliceParams::default()
+    })
+}
+
 /// The slice parameters of an IDR slice segment, for the buffer holding its
 /// NAL unit `raw` (see [`hevc::nal_units`]) with [`START_CODE_LEN`] bytes
 /// of start code in front; `buffer_len` is the buffer's length in bytes.
@@ -196,54 +445,20 @@ pub fn idr_slice(
     temporal_id_plus1: u8,
     buffer_len: usize,
 ) -> io::Result<IdrSlice> {
-    use sys::slice_flags as f;
     if !hevc::is_idr(unit_type) {
         return Err(invalid("a slice of a picture that is not IDR"));
     }
-    let data_at =
-        hevc::raw_index(raw, header.data_offset).ok_or_else(|| invalid("slice data offset"))?;
-    let mut flags = 0;
-    if header.sao_luma {
-        flags |= f::SAO_LUMA;
-    }
-    if header.sao_chroma {
-        flags |= f::SAO_CHROMA;
-    }
-    if header.deblocking_disabled {
-        flags |= f::DEBLOCKING_FILTER_DISABLED;
-    }
-    if header.loop_filter_across_slices {
-        flags |= f::LOOP_FILTER_ACROSS_SLICES_ENABLED;
-    }
-    if header.dependent {
-        flags |= f::DEPENDENT_SLICE_SEGMENT;
-    }
-    let data_byte_offset = START_CODE_LEN + data_at;
-    // The slice data's size in bits: from its offset to the end of the buffer.
-    let bit_size = buffer_len
-        .checked_sub(data_byte_offset)
-        .ok_or_else(|| invalid("slice data offset past the buffer"))?
-        .checked_mul(8)
-        .and_then(|bits| u32::try_from(bits).ok())
-        .ok_or_else(|| invalid("buffer size"))?;
-    let slice = sys::SliceParams {
-        bit_size,
-        data_byte_offset: u32::try_from(data_byte_offset)
-            .map_err(|_| invalid("slice data offset"))?,
-        num_entry_point_offsets: header.num_entry_point_offsets,
-        nal_unit_type: unit_type,
-        nuh_temporal_id_plus1: temporal_id_plus1,
-        slice_type: sys::SLICE_TYPE_I,
-        colour_plane_id: header.colour_plane_id,
-        slice_qp_delta: narrow_i8(header.qp_delta, "slice_qp_delta")?,
-        slice_cb_qp_offset: narrow_i8(header.cb_qp_offset, "slice_cb_qp_offset")?,
-        slice_cr_qp_offset: narrow_i8(header.cr_qp_offset, "slice_cr_qp_offset")?,
-        slice_beta_offset_div2: narrow_i8(header.beta_offset_div2, "slice_beta_offset_div2")?,
-        slice_tc_offset_div2: narrow_i8(header.tc_offset_div2, "slice_tc_offset_div2")?,
-        slice_segment_addr: header.segment_address,
-        flags,
-        ..sys::SliceParams::default()
-    };
+    let slice = slice_control(
+        header,
+        raw,
+        unit_type,
+        temporal_id_plus1,
+        buffer_len,
+        StartCode::AnnexB,
+        0,
+        [0; 16],
+        [0; 16],
+    )?;
     let mut decode_flags = sys::decode_flags::IRAP_PIC | sys::decode_flags::IDR_PIC;
     if header.no_output_of_prior_pics {
         decode_flags |= sys::decode_flags::NO_OUTPUT_OF_PRIOR;
@@ -342,9 +557,9 @@ mod tests {
         assert!(sps_control(&latent).is_err());
         let scaled = hevc::Pps {
             scaling_list_data_present: true,
-            ..pps
+            ..pps.clone()
         };
-        assert!(pps_control(&scaled).is_err());
+        assert!(pps_control(&scaled).is_ok());
         let tiled = hevc::Pps {
             column_width_minus1: [300; 20],
             ..pps
@@ -355,7 +570,7 @@ mod tests {
         assert!(idr_slice(&header, nal.raw, 1, 1, 4096).is_err());
         let hot = hevc::SliceHeader {
             qp_delta: 200,
-            ..header
+            ..header.clone()
         };
         assert!(idr_slice(&hot, nal.raw, nal.unit_type, 1, 4096).is_err());
         let past = hevc::SliceHeader {

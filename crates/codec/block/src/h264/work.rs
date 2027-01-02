@@ -8,7 +8,8 @@ use lemnos_contract_codec_block::BufferRef;
 use lemnos_contract_codec_block::work::Builder;
 
 pub use crate::work::{
-    DoesNotFit, FIRST_CONTROL, SETUP_BYTES, SLOT_PICTURE, SLOT_SOURCE, Setup, TAG_SETUP, TAG_STAMP,
+    BUF_FLAG_M2M_HOLD_CAPTURE_BUF, DoesNotFit, FIRST_CONTROL, SETUP_BYTES, SLOT_PICTURE,
+    SLOT_SOURCE, Setup, TAG_FLAGS, TAG_SETUP, TAG_STAMP,
 };
 
 /// Bytes of work one job is given room for. An H.264 slice's controls take about 3 KiB, the
@@ -30,6 +31,8 @@ pub struct Job<'a> {
     pub source_len: u32,
     /// The buffer the picture is decoded into.
     pub picture: u32,
+    /// Optional source-buffer flags (e.g. [`BUF_FLAG_M2M_HOLD_CAPTURE_BUF`]; omitted when `0`).
+    pub flags: u32,
     /// Control id and its bytes, in the order the block gets them.
     pub controls: &'a [(u32, &'a [u8])],
 }
@@ -58,6 +61,10 @@ pub fn build(out: &mut [u8], job: &Job<'_>) -> Result<usize, DoesNotFit> {
         .ok_or(DoesNotFit)?;
     work.item(TAG_STAMP, &job.stamp_ns.to_le_bytes())
         .ok_or(DoesNotFit)?;
+    if job.flags != 0 {
+        work.item(TAG_FLAGS, &job.flags.to_le_bytes())
+            .ok_or(DoesNotFit)?;
+    }
     for (tag, bytes) in job.controls {
         if *tag < FIRST_CONTROL {
             return Err(DoesNotFit);

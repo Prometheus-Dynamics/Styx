@@ -36,13 +36,21 @@ use crate::h264::dpb::{Dpb, NONE};
 use crate::h264::poc::{Pic, PocState};
 use crate::h264::ps::{Pps, Sps, parse_pps, parse_sps, peek_pps_id};
 use crate::h264::slice::{SliceHeader, parse_slice_header};
-use crate::h264::work::{self, Job, Setup};
+use crate::h264::work::{self, BUF_FLAG_M2M_HOLD_CAPTURE_BUF, Job, Setup};
 use crate::h264::{NalUnit, nal_units};
 use crate::link::Link;
 use crate::work::Stamps;
 
 /// The name the decoder registers under.
 pub const NAME: &str = "h264-v4l2-stateless";
+/// Allwinner tiled NV12 (`V4L2_PIX_FMT_SUNXI_TILED_NV12` / `V4L2_PIX_FMT_NV12_32L32`).
+pub const ST12: FourCc = FourCc::new(*b"ST12");
+/// Hantro 4x4 tiled NV12 (`V4L2_PIX_FMT_NV12_4L4`, fourcc `VT12`).
+pub const NV12_4L4: FourCc = FourCc::new(*b"VT12");
+/// 10-bit packed semi-planar 4:2:0 (`V4L2_PIX_FMT_NV15`).
+pub const NV15: FourCc = FourCc::new(*b"NV15");
+/// Negotiable capture pixel formats accepted by [`H264Decoder`].
+pub const SUPPORTED_OUTPUT_FORMATS: [FourCc; 4] = [FourCc::NV12, ST12, NV12_4L4, NV15];
 /// The length of the Annex B start code in front of a slice.
 const START_CODE_LEN: usize = 3;
 
@@ -74,6 +82,7 @@ pub struct H264Decoder {
     stamps: Stamps,
     decode_mode: DecodeMode,
     start_code: StartCode,
+    hold_capture_buf: bool,
 }
 
 impl H264Decoder {
@@ -95,7 +104,19 @@ impl H264Decoder {
             stamps: Stamps::default(),
             decode_mode: DecodeMode::SliceBased,
             start_code: StartCode::AnnexB,
+            hold_capture_buf: false,
         }
+    }
+
+    /// Enables or disables emitting `TAG_FLAGS = BUF_FLAG_M2M_HOLD_CAPTURE_BUF` (`0x200`) on
+    /// non-last slices in [`DecodeMode::SliceBased`] mode.
+    pub fn set_hold_capture_buf(&mut self, enabled: bool) {
+        self.hold_capture_buf = enabled;
+    }
+
+    /// Whether `HOLD_CAPTURE_BUF` emission is enabled for multi-slice frames.
+    pub fn hold_capture_buf(&self) -> bool {
+        self.hold_capture_buf
     }
 
     /// Sets the stateless decode mode ([`DecodeMode::SliceBased`] by default).
@@ -225,17 +246,21 @@ impl<M> Codec<M> for H264Decoder {
     }
 }
 
-impl<M> Decoder<M> for H264Decoder {
-    fn decode(
+impl H264Decoder {
+    /// Decodes one slice, emitting `TAG_FLAGS = BUF_FLAG_M2M_HOLD_CAPTURE_BUF` (`0x200`) when
+    /// `self.decode_mode == DecodeMode::SliceBased`, `self.hold_capture_buf` is enabled, and
+    /// `more_slices` is true (or another slice NAL follows inside the same input buffer).
+    pub fn decode_slice<M>(
         &mut self,
         input: &FrameLease<M>,
         output: &mut FrameLease<M>,
+        more_slices: bool,
     ) -> Result<(), CodecError> {
         if self.spss.is_empty() || self.ppss.is_empty() {
             return Err(rejected("no parameter sets: call set_parameter_sets first"));
         }
         let format = output.format();
-        if format.code != FourCc::NV12 {
+        if !SUPPORTED_OUTPUT_FORMATS.contains(&format.code) {
             return Err(rejected(format!("picture format {}", format.code)));
         }
         let (width, height) = (
@@ -254,7 +279,7 @@ impl<M> Decoder<M> for H264Decoder {
             .plane(0)
             .ok_or_else(|| rejected("the input has no plane"))?
             .data;
-        let (nal_ref_idc, unit_type, raw, source_offset, source_len) =
+        let (nal_ref_idc, unit_type, raw, source_offset, source_len, has_more_slices) =
             if self.start_code == StartCode::None && data.get(..START_CODE_LEN) != Some(&[0, 0, 1])
             {
                 let Some(&header_byte) = data.first() else {
@@ -265,7 +290,7 @@ impl<M> Decoder<M> for H264Decoder {
                 if unit_type != 1 && unit_type != 5 {
                     return Err(rejected("the first NAL unit is not a frame slice"));
                 }
-                (nal_ref_idc, unit_type, data, 0usize, data.len())
+                (nal_ref_idc, unit_type, data, 0usize, data.len(), more_slices)
             } else {
                 if data.get(..START_CODE_LEN) != Some(&[0, 0, 1]) {
                     return Err(rejected("the slice does not start with a start code"));
@@ -283,8 +308,14 @@ impl<M> Decoder<M> for H264Decoder {
                 if unit_type != 1 && unit_type != 5 {
                     return Err(rejected("the first NAL unit is not a frame slice"));
                 }
+                let mut more_in_buf = false;
                 let end = match self.decode_mode {
-                    DecodeMode::SliceBased => START_CODE_LEN + raw.len(),
+                    DecodeMode::SliceBased => {
+                        more_in_buf = nal_units(data)
+                            .skip(1)
+                            .any(|nal| nal.unit_type == 1 || nal.unit_type == 5);
+                        START_CODE_LEN + raw.len()
+                    }
                     DecodeMode::FrameBased => {
                         let mut end = START_CODE_LEN + raw.len();
                         let base = data.as_ptr() as usize;
@@ -307,6 +338,7 @@ impl<M> Decoder<M> for H264Decoder {
                     raw,
                     source_offset,
                     end - source_offset,
+                    more_slices || more_in_buf,
                 )
             };
         if self.scratch.len() < raw.len() {
@@ -362,7 +394,7 @@ impl<M> Decoder<M> for H264Decoder {
         let sps = &self.spss[sps_at];
         let pps = &self.ppss[pps_at];
         if starts_picture {
-            self.dpb.check_frame_num(&header, sps).map_err(rejected)?;
+            self.dpb.fill_frame_num_gap(&header, sps).map_err(rejected)?;
         }
         let pic = match (&self.current, starts_picture) {
             (Some(current), false) => current.pic,
@@ -395,12 +427,20 @@ impl<M> Decoder<M> for H264Decoder {
             .stamps
             .advance()
             .ok_or_else(|| rejected("this decoder has no stamps left"))?;
+        let job_flags = if self.decode_mode == DecodeMode::SliceBased
+            && self.hold_capture_buf
+            && has_more_slices
+        {
+            BUF_FLAG_M2M_HOLD_CAPTURE_BUF
+        } else {
+            0
+        };
         let job = Job {
             setup: Setup {
                 coded: sys::PIX_FMT_H264_SLICE,
                 width,
                 height,
-                picture: FourCc::NV12.to_u32(),
+                picture: format.code.to_u32(),
                 planes: 1,
             },
             stamp_ns,
@@ -408,6 +448,7 @@ impl<M> Decoder<M> for H264Decoder {
             source_offset: u32::try_from(source_offset).map_err(|_| rejected("slice offset"))?,
             source_len: u32::try_from(source_len).map_err(|_| rejected("slice length"))?,
             picture,
+            flags: job_flags,
             controls: &controls,
         };
         let len = work::build(&mut self.work, &job)
@@ -437,6 +478,16 @@ impl<M> Decoder<M> for H264Decoder {
         };
         self.current = Some(current);
         Ok(())
+    }
+}
+
+impl<M> Decoder<M> for H264Decoder {
+    fn decode(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        self.decode_slice(input, output, false)
     }
 }
 

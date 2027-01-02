@@ -1317,3 +1317,122 @@ fn styx_h264s_own_stream_parses_to_its_settings() {
     let frame_nums: Vec<u32> = headers.iter().map(|h| h.frame_num).collect();
     assert_eq!(frame_nums, [0, 1, 2, 0, 1]);
 }
+
+#[test]
+fn gaps_in_frame_num_inserts_non_existing_placeholders_when_allowed() {
+    let sps_spec = SpsSpec::baseline(4, 2, 2);
+    let pps = PpsSpec::plain(0);
+    let ctx = Ctx::new(sps_spec, pps);
+    let mut sps_gap = ctx.sps.clone();
+    sps_gap.gaps_allowed = true;
+    let mut dpb = Dpb::new();
+
+    let idr = ctx.header(&SliceSpec::idr(pps));
+    dpb.mark(&idr, &sps_gap, 1_000, Poc::default()).unwrap();
+
+    // Jump frame_num from 0 -> 4 (missing 1, 2, 3).
+    let p4 = ctx.header(&SliceSpec::p(pps, 4));
+    assert!(dpb.check_frame_num(&p4, &sps_gap).is_err());
+    let inserted = dpb.fill_frame_num_gap(&p4, &sps_gap).unwrap();
+    assert_eq!(inserted, 3);
+    let placeholders: Vec<u32> = dpb
+        .frames()
+        .filter(|(_, f)| f.non_existing)
+        .map(|(_, f)| f.frame_num)
+        .collect();
+    assert_eq!(placeholders.len(), 3);
+    for expected in [1u32, 2, 3] {
+        assert!(placeholders.contains(&expected));
+    }
+
+    // Disallowing gaps refuses the jump.
+    let mut sps_no_gap = ctx.sps.clone();
+    sps_no_gap.gaps_allowed = false;
+    let mut dpb2 = Dpb::new();
+    dpb2.mark(&idr, &sps_no_gap, 1_000, Poc::default()).unwrap();
+    assert!(matches!(
+        dpb2.fill_frame_num_gap(&p4, &sps_no_gap),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn display_order_reorders_b_frames_by_poc() {
+    let mut q = super::poc::DisplayOrder::new();
+    q.push(0, "I0");
+    assert_eq!(q.pop_ready(2), None);
+    q.push(8, "P8");
+    assert_eq!(q.pop_ready(2), None);
+    q.push(4, "B4");
+    assert_eq!(q.pop_ready(2), Some((0, "I0")));
+    q.push(2, "B2");
+    assert_eq!(q.pop_ready(2), Some((2, "B2")));
+    let rest: Vec<_> = q.flush().into_iter().map(|(_, v)| v).collect();
+    assert_eq!(rest, vec!["B4", "P8"]);
+}
+
+#[test]
+fn h264_decoder_emits_hold_capture_buf_and_negotiates_tiled_formats() {
+    use crate::decoder::Session;
+    use crate::h264::decoder::{H264Decoder, NV12_4L4, NV15, ST12};
+    use crate::h264::work::{BUF_FLAG_M2M_HOLD_CAPTURE_BUF, TAG_FLAGS, TAG_SETUP};
+    use lemnos_contract_codec_block::work::Work;
+    use std::sync::{Arc, Mutex};
+    use styx_codec_api::FourCc;
+    use styx_format::{MediaFormat, Resolution};
+    use styx_frame::{BufferSize, FrameEntry, FramePool, Layouts, PlaneLayout, packed_layouts};
+
+    const H264_STREAM: &[u8] = include_bytes!("fixtures/openh264_cbp.h264");
+
+    struct Cap(Arc<Mutex<Vec<Vec<(u32, Vec<u8>)>>>>);
+    impl Session for Cap {
+        fn run(&mut self, work: &[u8]) -> std::result::Result<u32, styx_codec_api::CodecError> {
+            let w = Work::parse(work).unwrap();
+            let items = w.items().map(|(t, b)| (t, b.to_vec())).collect();
+            self.0.lock().unwrap().push(items);
+            Ok(0)
+        }
+    }
+
+    let jobs = Arc::new(Mutex::new(Vec::new()));
+    let jc = jobs.clone();
+    let mut dec = H264Decoder::new(move || Ok(Box::new(Cap(jc.clone()))));
+    dec.set_parameter_sets(H264_STREAM).unwrap();
+    dec.set_hold_capture_buf(true);
+    assert!(dec.hold_capture_buf());
+
+    let idr = crate::h264::nal_units(H264_STREAM)
+        .find(|n| n.unit_type == 5)
+        .unwrap();
+    let mut au = vec![0, 0, 1];
+    au.extend_from_slice(idr.raw);
+
+    let pool = FramePool::<()>::host(4, BufferSize::new(64 * 1024, 0)).unwrap();
+    let in_fmt = MediaFormat::with_defaults(FourCc::H264, Resolution::new(96, 64).unwrap());
+    let in_layout = Layouts::new(&[PlaneLayout::new(0, au.len(), au.len())]).unwrap();
+    let mut input = pool
+        .acquire_at(0, FrameEntry::new(1, 0, in_fmt, in_layout))
+        .unwrap();
+    input.write().unwrap().bytes()[..au.len()].copy_from_slice(&au);
+
+    for (idx, fmt) in [ST12, NV12_4L4, NV15].into_iter().enumerate() {
+        let out_fmt = MediaFormat::with_defaults(fmt, Resolution::new(96, 64).unwrap());
+        let out_layout = packed_layouts(FourCc::NV12, 96, 64, None, None).unwrap();
+        let mut output = pool
+            .acquire_at(1, FrameEntry::new(1, 0, out_fmt, out_layout))
+            .unwrap();
+        let more = idx == 0;
+        dec.decode_slice(&input, &mut output, more).unwrap();
+        let g = jobs.lock().unwrap();
+        let last = g.last().unwrap();
+        let setup = &last.iter().find(|(t, _)| *t == TAG_SETUP).unwrap().1;
+        let pic_fmt = u32::from_le_bytes(setup[12..16].try_into().unwrap());
+        assert_eq!(pic_fmt, fmt.to_u32());
+        let flag = last.iter().find(|(t, _)| *t == TAG_FLAGS).map(|(_, b)| b.as_slice());
+        if more {
+            assert_eq!(flag, Some(BUF_FLAG_M2M_HOLD_CAPTURE_BUF.to_le_bytes().as_slice()));
+        } else {
+            assert_eq!(flag, None);
+        }
+    }
+}

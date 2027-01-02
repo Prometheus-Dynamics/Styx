@@ -411,6 +411,10 @@ fn decode_params(view: &SliceView<'_>) -> Result<sys::DecodeParams, CodecError> 
     if !h.is_idr() {
         let max = view.sps.max_frame_num();
         for (slot, frame) in view.dpb.frames() {
+            if frame.non_existing {
+                // H.264 8.2.5.2 placeholder frame: no real capture buffer or timestamp exists.
+                continue;
+            }
             let in_list = view.lists.list(0).contains(&slot) || view.lists.list(1).contains(&slot);
             let pic_num = view
                 .dpb

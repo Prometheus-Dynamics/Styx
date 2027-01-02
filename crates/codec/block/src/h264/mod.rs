@@ -49,9 +49,9 @@ mod tests;
 
 pub use crate::bitstream::{BitReader, Error, Result, unescape};
 pub use controls::{Controls, DecodeMode, SliceView, StartCode};
-pub use decoder::{H264Decoder, candidate, descriptor};
+pub use decoder::{H264Decoder, NV12_4L4, NV15, ST12, SUPPORTED_OUTPUT_FORMATS, candidate, descriptor};
 pub use dpb::{Dpb, NONE, RefLists};
-pub use poc::{Poc, PocState};
+pub use poc::{DisplayOrder, Poc, PocState};
 pub use ps::{Pps, ScalingLists, Sps, parse_pps, parse_sps, peek_pps_id};
 pub use slice::{Mmco, RplMod, SliceHeader, SliceKind, WeightEntry, parse_slice_header};
 
