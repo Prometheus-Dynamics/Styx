@@ -114,7 +114,9 @@ pub fn turn_with_blitter(
     if rotation != Rotation::R0
         && let Some(blitter) = blitter
         && blitter.has_hw()
-        && blitter.blit(crate::blitter::BlitOp::Rotate, src, dst).is_ok()
+        && blitter
+            .blit(crate::blitter::BlitOp::Rotate(rotation), src, dst)
+            .is_ok()
     {
         return Ok(());
     }
@@ -328,5 +330,50 @@ mod tests {
         assert_eq!(turned(media, Rotation::R180), Some(media));
         assert!(turns(media.code));
         assert!(!turns("RGB3".parse().expect("fourcc")));
+    }
+
+    #[test]
+    fn turn_with_blitter_falls_back_to_simd_rotation() {
+        let (w, h) = (8_usize, 4_usize);
+        let mut src = nv12(w as u32, h as u32, 16);
+        {
+            let mut write = src.write().expect("writable");
+            let y = write.plane(0).expect("Y");
+            for row in 0..h {
+                for col in 0..w {
+                    y.data[row * y.stride + col] = (row * w + col + 1) as u8;
+                }
+            }
+            let uv = write.plane(1).expect("UV");
+            for row in 0..h / 2 {
+                for col in 0..w / 2 {
+                    uv.data[row * uv.stride + col * 2] = (50 + row * 8 + col) as u8;
+                    uv.data[row * uv.stride + col * 2 + 1] = (150 + row * 8 + col) as u8;
+                }
+            }
+        }
+        let mut blitter = crate::blitter::Blitter::software_only(FourCc::NV12, FourCc::NV12);
+        for rotation in [Rotation::R90, Rotation::R180, Rotation::R270] {
+            let (tw, th) = if rotation.swaps() { (h, w) } else { (w, h) };
+            let mut dst_blitter = nv12(tw as u32, th as u32, 32);
+            let mut dst_ref = nv12(tw as u32, th as u32, 32);
+            let layouts = *dst_blitter.layouts();
+            turn_with_blitter(&src, &mut dst_blitter, &layouts, rotation, Some(&mut blitter))
+                .expect("turn_with_blitter");
+            turn(&src, &mut dst_ref, &layouts, rotation).expect("ref turn");
+            assert_eq!(
+                dst_blitter.read().unwrap().plane(0).unwrap().data,
+                dst_ref.read().unwrap().plane(0).unwrap().data,
+                "Y mismatch for {rotation}"
+            );
+            assert_eq!(
+                dst_blitter.read().unwrap().plane(1).unwrap().data,
+                dst_ref.read().unwrap().plane(1).unwrap().data,
+                "UV mismatch for {rotation}"
+            );
+            // Direct Blitter::blit with non-zero Rotate must refuse rather than running a 0° resize.
+            let res = blitter.blit(crate::blitter::BlitOp::Rotate(rotation), &src, &mut dst_blitter);
+            assert!(res.is_err(), "direct Rotate({rotation}) must not invoke scaler fallback");
+        }
     }
 }

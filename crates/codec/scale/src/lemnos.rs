@@ -69,6 +69,69 @@ pub struct Stats {
     pub zero_copy_out_jobs: u64,
 }
 
+/// DRM rotation bit matching `Lemnos/drivers/k230-gsdma/src/uapi.rs` (`drm::ROTATE_0`).
+pub const DRM_ROTATE_0: u32 = 1 << 0;
+/// DRM rotation bit matching `Lemnos/drivers/k230-gsdma/src/uapi.rs` (`drm::ROTATE_90`).
+pub const DRM_ROTATE_90: u32 = 1 << 1;
+/// DRM rotation bit matching `Lemnos/drivers/k230-gsdma/src/uapi.rs` (`drm::ROTATE_180`).
+pub const DRM_ROTATE_180: u32 = 1 << 2;
+/// DRM rotation bit matching `Lemnos/drivers/k230-gsdma/src/uapi.rs` (`drm::ROTATE_270`).
+pub const DRM_ROTATE_270: u32 = 1 << 3;
+
+/// Clockwise orthogonal rotation passed to [`Lemnos::convert_rotated`].
+///
+/// The DRM bit mapping matches `Lemnos/drivers/k230-gsdma/src/job.rs` (`drm::ROTATE_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Rotation {
+    #[default]
+    R0,
+    R90,
+    R180,
+    R270,
+}
+
+impl Rotation {
+    /// Converts to the corresponding `DRM_MODE_ROTATE_*` bit.
+    #[must_use]
+    pub const fn drm_bits(self) -> u32 {
+        match self {
+            Self::R0 => DRM_ROTATE_0,
+            Self::R90 => DRM_ROTATE_90,
+            Self::R180 => DRM_ROTATE_180,
+            Self::R270 => DRM_ROTATE_270,
+        }
+    }
+
+    /// Parses a `DRM_MODE_ROTATE_*` bitmask (rejects anything other than exactly one turn bit).
+    #[must_use]
+    pub const fn from_drm(bits: u32) -> Option<Self> {
+        match bits {
+            DRM_ROTATE_0 => Some(Self::R0),
+            DRM_ROTATE_90 => Some(Self::R90),
+            DRM_ROTATE_180 => Some(Self::R180),
+            DRM_ROTATE_270 => Some(Self::R270),
+            _ => None,
+        }
+    }
+
+    /// Rotation angle in clockwise degrees (`0`, `90`, `180`, or `270`).
+    #[must_use]
+    pub const fn degrees(self) -> u32 {
+        match self {
+            Self::R0 => 0,
+            Self::R90 => 90,
+            Self::R180 => 180,
+            Self::R270 => 270,
+        }
+    }
+
+    /// Returns `true` for quarter turns (`90°` / `270°`), which swap width and height.
+    #[must_use]
+    pub const fn swaps(self) -> bool {
+        matches!(self, Self::R90 | Self::R270)
+    }
+}
+
 /// Returns `true` when `name` or `driver` identifies a Canaan K230 GSDMA 2D copy/rotate block
 /// (no hardware resize capability).
 #[must_use]
@@ -465,6 +528,30 @@ impl Lemnos {
         src_size: Option<(u32, u32)>,
         dst_size: Option<(u32, u32)>,
     ) -> Result<Self, CodecError> {
+        let is_resize = match (src_size, dst_size) {
+            (Some(s), Some(d)) => s != d,
+            _ => false,
+        };
+        Self::open_inner(socket, client_name, code, is_resize)
+    }
+
+    /// Opens a scaler device for an explicit orthogonal [`Rotation`] (allowing `k230-gsdma` for
+    /// 1:1 copy or 90°/180°/270° turns where quarter turns swap width and height).
+    pub fn open_for_rotation(
+        socket: impl AsRef<FsPath>,
+        client_name: &str,
+        code: FourCc,
+        _rotation: Rotation,
+    ) -> Result<Self, CodecError> {
+        Self::open_inner(socket, client_name, code, false)
+    }
+
+    fn open_inner(
+        socket: impl AsRef<FsPath>,
+        client_name: &str,
+        code: FourCc,
+        is_resize: bool,
+    ) -> Result<Self, CodecError> {
         let client = styx_lemnos::connect(socket, client_name).map_err(unavailable)?;
         let entries = ranked_devices(&client, IMAGE_SCALER_TAG)?;
         if entries.is_empty() {
@@ -472,10 +559,6 @@ impl Lemnos {
                 "no device provides {IMAGE_SCALER_TAG}"
             )));
         }
-        let is_resize = match (src_size, dst_size) {
-            (Some(s), Some(d)) => s != d,
-            _ => false,
-        };
         let want = code.to_u32();
         let mut last_err = None;
         for entry in entries {
@@ -617,6 +700,54 @@ impl Lemnos {
     /// What the converter has moved so far.
     pub fn stats(&self) -> Stats {
         self.state.stats
+    }
+
+    /// Submits an orthogonal rotation job (`0°`/`90°`/`180°`/`270°`) using the exact
+    /// [`Rotation`] angle (mapped to `drm::ROTATE_*`).
+    ///
+    /// `R0` delegates to [`Converter::convert`] (1:1 copy). Non-zero turns validate the expected
+    /// destination dimensions and are rejected explicitly until the pinned
+    /// `lemnos-contract-image-scaler::ScaleJob` wire format carries a per-job rotation field,
+    /// ensuring hardware never silently executes a 0° copy instead of a quarter/half turn.
+    pub fn convert_rotated<M>(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+        rotation: Rotation,
+    ) -> Result<(), CodecError> {
+        if rotation == Rotation::R0 {
+            return Converter::convert(self, input, output);
+        }
+        let code = self.descriptor.input;
+        let (src, dst) = (input.format(), output.format());
+        if src.code != code || dst.code != code {
+            return Err(CodecError::Rejected(format!(
+                "this converter takes {code} to {code}, got {} to {}",
+                src.code, dst.code
+            )));
+        }
+        let (sw, sh) = (
+            src.resolution.width.get(),
+            src.resolution.height.get(),
+        );
+        let (dw, dh) = (
+            dst.resolution.width.get(),
+            dst.resolution.height.get(),
+        );
+        let expected = if rotation.swaps() { (sh, sw) } else { (sw, sh) };
+        if (dw, dh) != expected {
+            return Err(CodecError::Rejected(format!(
+                "rotate {}° expects {sw}x{sh} -> {}x{}, got {dw}x{dh}",
+                rotation.degrees(),
+                expected.0,
+                expected.1
+            )));
+        }
+        Err(CodecError::Rejected(format!(
+            "image.scaler/1 ScaleJob wire contract does not yet carry per-job rotation {}° (drm::ROTATE={:#x}); refusing to submit a 0° copy",
+            rotation.degrees(),
+            rotation.drm_bits()
+        )))
     }
 }
 
@@ -1188,5 +1319,26 @@ mod tests {
         assert!(!fits_format(FourCc::H264, 640, 480));
         assert!(!fits_format(FourCc::JPEG, 640, 480));
         assert!(!fits_format(FourCc::new(*b"XXXX"), 640, 480));
+    }
+
+    #[test]
+    fn rotation_drm_bits_match_k230_gsdma_and_reject_invalid_masks() {
+        assert_eq!(Rotation::R0.drm_bits(), 1 << 0);
+        assert_eq!(Rotation::R90.drm_bits(), 1 << 1);
+        assert_eq!(Rotation::R180.drm_bits(), 1 << 2);
+        assert_eq!(Rotation::R270.drm_bits(), 1 << 3);
+
+        for rot in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
+            assert_eq!(Rotation::from_drm(rot.drm_bits()), Some(rot));
+        }
+        assert!(!Rotation::R0.swaps());
+        assert!(Rotation::R90.swaps());
+        assert!(!Rotation::R180.swaps());
+        assert!(Rotation::R270.swaps());
+
+        // Reject zero, combined rotation bits, and reflection bits.
+        assert_eq!(Rotation::from_drm(0), None);
+        assert_eq!(Rotation::from_drm(DRM_ROTATE_0 | DRM_ROTATE_90), None);
+        assert_eq!(Rotation::from_drm(DRM_ROTATE_90 | (1 << 4)), None);
     }
 }

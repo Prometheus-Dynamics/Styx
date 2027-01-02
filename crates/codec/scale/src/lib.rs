@@ -32,8 +32,9 @@ use styx_codec_api::{Candidate, CodecError, Implementation, Registry, Selection}
 pub use kernel::{Path, convert_pixels, resample};
 pub use layout::{Filter, Kind, Rgb};
 pub use lemnos::{
-    CONVERT_NAME as LEMNOS_CONVERT_NAME, IMAGE_CONVERT_TAG, IMAGE_SCALER_TAG, IN_BUFFER,
-    JOB_TIMEOUT, Lemnos, LemnosConvert, NAME as LEMNOS_NAME, OUT_BUFFER, Stats, is_gsdma_device,
+    CONVERT_NAME as LEMNOS_CONVERT_NAME, DRM_ROTATE_0, DRM_ROTATE_90, DRM_ROTATE_180,
+    DRM_ROTATE_270, IMAGE_CONVERT_TAG, IMAGE_SCALER_TAG, IN_BUFFER, JOB_TIMEOUT, Lemnos,
+    LemnosConvert, NAME as LEMNOS_NAME, OUT_BUFFER, Rotation, Stats, is_gsdma_device,
     rank_device_entry,
 };
 pub use software::{NAME as SOFTWARE_NAME, Software};

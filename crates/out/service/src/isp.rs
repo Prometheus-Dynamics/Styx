@@ -2273,17 +2273,11 @@ impl Stage {
             return;
         };
         for out in &mut self.outs {
-            let sz = (
-                out.media.resolution.width.get(),
-                out.media.resolution.height.get(),
-            );
-            let blitter = crate::blitter::Blitter::open(
+            let blitter = crate::blitter::Blitter::open_for_rotation(
                 Some(socket),
                 "styx-service-rotate",
                 out.media.code,
-                out.media.code,
-                Some(sz),
-                Some(sz),
+                self.plan.rotation,
             );
             if blitter.has_hw() {
                 out.blitter = Some(blitter);

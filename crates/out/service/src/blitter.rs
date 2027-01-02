@@ -18,7 +18,18 @@ use std::time::{Duration, Instant};
 use styx_codec_api::{CodecError, Converter};
 use styx_format::FourCc;
 use styx_frame::{FrameLease, MemoryKind};
-use styx_scale::{Lemnos, LemnosConvert, Path as ScalePath, Software};
+use styx_scale::{Lemnos, LemnosConvert, Path as ScalePath, Rotation as ScaleRotation, Software};
+
+use crate::turn::Rotation;
+
+fn to_scale_rotation(rotation: Rotation) -> ScaleRotation {
+    match rotation {
+        Rotation::R0 => ScaleRotation::R0,
+        Rotation::R90 => ScaleRotation::R90,
+        Rotation::R180 => ScaleRotation::R180,
+        Rotation::R270 => ScaleRotation::R270,
+    }
+}
 
 fn is_gsdma_device(name: &str, driver: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -36,8 +47,8 @@ pub enum BlitOp {
     CopyOrConvert,
     /// Resize (same format or combined resize+CSC).
     Resize,
-    /// Orthogonal 90/180/270° rotation.
-    Rotate,
+    /// Orthogonal rotation with an explicit angle (`0°`/`90°`/`180°`/`270°`).
+    Rotate(Rotation),
     /// Alpha blend (not supported by V4L2 RGA).
     Blend,
     /// Solid fill (not supported by V4L2 RGA).
@@ -112,11 +123,22 @@ pub fn preflight_ok(kind: BlitterKind, req: &BlitRequest) -> Result<(), &'static
 
     match kind {
         BlitterKind::K230Gsdma => {
-            if is_resize || req.op == BlitOp::Resize {
-                return Err("k230-gsdma has no hardware resize capability");
-            }
             if is_csc {
                 return Err("k230-gsdma does not perform format conversion (CSC)");
+            }
+            if let BlitOp::Rotate(rotation) = req.op {
+                let expected = if rotation.swaps() {
+                    (req.src_size.1, req.src_size.0)
+                } else {
+                    req.src_size
+                };
+                if req.dst_size != expected {
+                    return Err("k230-gsdma rotation destination dimensions do not match angle");
+                }
+                return Ok(());
+            }
+            if is_resize || req.op == BlitOp::Resize {
+                return Err("k230-gsdma has no hardware resize capability");
             }
             Ok(())
         }
@@ -229,10 +251,23 @@ impl HwBackend {
         }
     }
 
-    fn convert<M>(&mut self, input: &FrameLease<M>, output: &mut FrameLease<M>) -> Result<(), CodecError> {
-        match self {
-            Self::Scaler(s) => Converter::convert(s, input, output),
-            Self::Convert(c) => Converter::convert(c, input, output),
+    fn blit<M>(
+        &mut self,
+        op: BlitOp,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<M>,
+    ) -> Result<(), CodecError> {
+        match (self, op) {
+            (Self::Scaler(s), BlitOp::Rotate(rot)) => {
+                s.convert_rotated(input, output, to_scale_rotation(rot))
+            }
+            (Self::Convert(c), BlitOp::Rotate(Rotation::R0)) => Converter::convert(c, input, output),
+            (Self::Convert(_), BlitOp::Rotate(rot)) => Err(CodecError::Rejected(format!(
+                "image.convert/1 does not support rotation {}°",
+                rot.degrees()
+            ))),
+            (Self::Scaler(s), _) => Converter::convert(s, input, output),
+            (Self::Convert(c), _) => Converter::convert(c, input, output),
         }
     }
 }
@@ -312,6 +347,28 @@ impl Blitter {
         }
     }
 
+    /// Opens a blitter configured for an explicit orthogonal rotation angle (allowing
+    /// `k230-gsdma` when quarter turns swap width and height).
+    pub fn open_for_rotation(
+        lemnos_socket: Option<&FsPath>,
+        client_name: &str,
+        fmt: FourCc,
+        rotation: Rotation,
+    ) -> Self {
+        let hw = lemnos_socket.and_then(|socket| {
+            let s = Lemnos::open_for_rotation(socket, client_name, fmt, to_scale_rotation(rotation))
+                .ok()?;
+            Some(HwBackend::Scaler(s))
+        });
+        Self {
+            hw,
+            sw: Software::new(fmt, fmt, ScalePath::Fast),
+            backoff: BlitterBackoff::default(),
+            stats: BlitterStats::default(),
+            last_reason: None,
+        }
+    }
+
     /// Whether a hardware blitter backend is currently attached.
     #[must_use]
     pub fn has_hw(&self) -> bool {
@@ -360,12 +417,13 @@ impl Blitter {
             dst_memory: output.memory_kind(),
         };
         let now = Instant::now();
+        let mut last_hw_err = None;
         if let Some(hw) = self.hw.as_mut() {
             if !self.backoff.allow(now) {
                 self.stats.preflight_skips += 1;
             } else {
                 match preflight_ok(hw.kind(), &req) {
-                    Ok(()) => match hw.convert(input, output) {
+                    Ok(()) => match hw.blit(op, input, output) {
                         Ok(()) => {
                             self.backoff.record_success();
                             self.stats.hw_jobs += 1;
@@ -374,7 +432,9 @@ impl Blitter {
                         Err(e) => {
                             self.backoff.record_failure(now);
                             self.stats.hw_fallbacks += 1;
-                            self.last_reason = Some(e.to_string());
+                            let msg = e.to_string();
+                            self.last_reason = Some(msg.clone());
+                            last_hw_err = Some(e);
                         }
                     },
                     Err(reason) => {
@@ -383,6 +443,16 @@ impl Blitter {
                     }
                 }
             }
+        }
+        if let BlitOp::Rotate(rot) = op
+            && rot != Rotation::R0
+        {
+            return Err(last_hw_err.unwrap_or_else(|| {
+                CodecError::Unavailable(format!(
+                    "no hardware rotation backend for {}°; caller must run SIMD turn",
+                    rot.degrees()
+                ))
+            }));
         }
         let res = Converter::convert(&mut self.sw, input, output);
         if res.is_ok() {
@@ -454,6 +524,78 @@ mod tests {
                     FourCc::RGB3,
                     (640, 480),
                     (640, 480),
+                    MemoryKind::Dmabuf
+                )
+            )
+            .is_err()
+        );
+        // Quarter turns swap width/height; 180° keeps width/height.
+        assert!(
+            preflight_ok(
+                BlitterKind::K230Gsdma,
+                &req(
+                    BlitOp::Rotate(Rotation::R90),
+                    FourCc::NV12,
+                    FourCc::NV12,
+                    (640, 480),
+                    (480, 640),
+                    MemoryKind::Dmabuf
+                )
+            )
+            .is_ok()
+        );
+        assert!(
+            preflight_ok(
+                BlitterKind::K230Gsdma,
+                &req(
+                    BlitOp::Rotate(Rotation::R270),
+                    FourCc::NV12,
+                    FourCc::NV12,
+                    (640, 480),
+                    (480, 640),
+                    MemoryKind::Dmabuf
+                )
+            )
+            .is_ok()
+        );
+        assert!(
+            preflight_ok(
+                BlitterKind::K230Gsdma,
+                &req(
+                    BlitOp::Rotate(Rotation::R180),
+                    FourCc::NV12,
+                    FourCc::NV12,
+                    (640, 480),
+                    (640, 480),
+                    MemoryKind::Dmabuf
+                )
+            )
+            .is_ok()
+        );
+        // Mismatched dimensions for the angle or CSC during rotation must be rejected.
+        assert!(
+            preflight_ok(
+                BlitterKind::K230Gsdma,
+                &req(
+                    BlitOp::Rotate(Rotation::R90),
+                    FourCc::NV12,
+                    FourCc::NV12,
+                    (640, 480),
+                    (640, 480),
+                    MemoryKind::Dmabuf
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            preflight_ok(
+                BlitterKind::K230Gsdma,
+                &req(
+                    BlitOp::Rotate(Rotation::R90),
+                    FourCc::NV12,
+                    FourCc::RGB3,
+                    (640, 480),
+                    (480, 640),
                     MemoryKind::Dmabuf
                 )
             )
