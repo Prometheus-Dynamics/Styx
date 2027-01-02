@@ -5025,6 +5025,7 @@ dependencies = [
  "styx-preview",
  "styx-record",
  "styx-rkisp",
+ "styx-scale",
  "styx-select",
  "styx-settings",
  "styx-simd",
