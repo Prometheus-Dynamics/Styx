@@ -12,6 +12,7 @@ pub mod bool_dec;
 pub mod compressed_hdr;
 pub mod controls;
 pub mod decoder;
+pub mod default_probs;
 pub mod dpb;
 pub mod header;
 

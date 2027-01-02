@@ -1,6 +1,7 @@
 //! VP9 8-slot reference frame pool and 4 persisted frame contexts (`NUM_FRAME_CTX = 4`).
 
 use crate::vp9::controls::{CompressedHdr, MvProbs, NUM_FRAME_CTX, reset_frame_ctx};
+use crate::vp9::default_probs::DEFAULT_COEF_PROBS;
 
 /// Number of reference slots in VP9 (`NUM_REF_FRAMES`).
 pub const NUM_REF_FRAMES: usize = 8;
@@ -12,19 +13,16 @@ pub const DEFAULT_MODE_DELTAS: [i8; 2] = [0, 0];
 
 /// Default VP9 probability context (VP9 spec 10.6).
 ///
-/// NOTE for `Wave4C`/`Wave4E2`: non-coefficient probability tables (`skip`, `is_inter`,
-/// `inter_mode`, `tx*`, `interp_filter`, `comp_mode`, `single_ref`, `comp_ref`, `mv`, `y_mode`,
-/// `uv_mode`, `partition`) are populated with standard VP9 initial values. `coef` currently
-/// defaults to uniform `128` and must be populated with the exact VP9 spec 10.6
-/// `default_coef_probs_*` tables before Hantro G2 silicon conformance validation (`rkvdec`
-/// parses compressed headers in hardware and does not require `CID_COMPRESSED_HDR`).
+/// All probability tables (`tx*`, `coef`, `skip`, `inter_mode`, `interp_filter`, `is_inter`,
+/// `comp_mode`, `single_ref`, `comp_ref`, `y_mode`, `uv_mode`, `partition`, `mv`) match Linux
+/// `drivers/media/v4l2-core/v4l2-vp9.c` (`v4l2_vp9_default_probs`) for Hantro G2 silicon
+/// conformance (`rkvdec` parses compressed headers in hardware and omits `CID_COMPRESSED_HDR`).
 pub fn default_frame_context() -> CompressedHdr {
     let mut ctx = CompressedHdr::default();
     ctx.tx8 = [[100], [66]];
     ctx.tx16 = [[20, 152], [15, 101]];
     ctx.tx32 = [[3, 136, 37], [5, 52, 13]];
-    // Neutral uniform default until VP9 spec 10.6 coef tables are embedded for Hantro G2.
-    ctx.coef = [[[[[[128; 3]; 6]; 6]; 2]; 2]; 4];
+    ctx.coef = DEFAULT_COEF_PROBS;
     ctx.skip = [192, 128, 64];
     ctx.inter_mode = [
         [2, 173, 34],
@@ -38,7 +36,7 @@ pub fn default_frame_context() -> CompressedHdr {
     ctx.interp_filter = [[235, 162], [36, 255], [34, 3], [149, 144]];
     ctx.is_inter = [9, 102, 187, 225];
     ctx.comp_mode = [239, 183, 119, 96, 41];
-    ctx.single_ref = [[33, 9], [75, 9], [65, 9], [66, 9], [123, 9]];
+    ctx.single_ref = [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]];
     ctx.comp_ref = [50, 126, 123, 221, 226];
     ctx.y_mode = [
         [65, 32, 18, 144, 162, 194, 41, 51, 98],

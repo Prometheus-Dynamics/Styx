@@ -530,3 +530,60 @@ fn vp9_decoder_emits_hantro_and_rkvdec_profiles_with_superframe() {
         vec![CID_FRAME]
     );
 }
+
+#[test]
+fn default_frame_context_matches_vp9_spec_10_6_tables() {
+    let ctx = default_frame_context();
+
+    // Exact shape: [4][2][2][6][6][3] = 1728 entries.
+    assert_eq!(ctx.coef.len(), 4);
+    assert_eq!(std::mem::size_of_val(&ctx.coef), 4 * 2 * 2 * 6 * 6 * 3);
+
+    // Non-coef table fix verified against v4l2-vp9.c (`v4l2_vp9_default_probs.single_ref`).
+    assert_eq!(
+        ctx.single_ref,
+        [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]]
+    );
+
+    // Spot-check entries across all 4 tx sizes, intra+inter, Y+UV, bands 0..5, contexts 0..5.
+    assert_eq!(ctx.coef[0][0][0][0][0], [195, 29, 183]); // 4x4 Y intra band 0 ctx 0
+    assert_eq!(ctx.coef[0][0][0][5][5], [3, 12, 31]); // 4x4 Y intra band 5 ctx 5
+    assert_eq!(ctx.coef[0][1][1][3][4], [1, 44, 85]); // 4x4 UV inter band 3 ctx 4
+    assert_eq!(ctx.coef[1][0][0][0][2], [6, 31, 56]); // 8x8 Y intra band 0 ctx 2
+    assert_eq!(ctx.coef[1][1][1][5][5], [1, 23, 41]); // 8x8 UV inter band 5 ctx 5
+    assert_eq!(ctx.coef[2][0][1][2][3], [1, 60, 101]); // 16x16 Y inter band 2 ctx 3
+    assert_eq!(ctx.coef[2][1][0][4][2], [1, 88, 142]); // 16x16 UV intra band 4 ctx 2
+    assert_eq!(ctx.coef[3][0][0][0][0], [17, 38, 140]); // 32x32 Y intra band 0 ctx 0
+    assert_eq!(ctx.coef[3][0][1][1][5], [10, 49, 61]); // 32x32 Y inter band 1 ctx 5
+    assert_eq!(ctx.coef[3][1][0][3][1], [24, 130, 194]); // 32x32 UV intra band 3 ctx 1
+    assert_eq!(ctx.coef[3][1][1][5][5], [1, 16, 6]); // 32x32 UV inter band 5 ctx 5
+
+    // Verify no leftover uniform [128, 128, 128] rows, and band 0 contexts 3..5 are zero-padded.
+    let mut active_rows = 0usize;
+    let mut pad_rows = 0usize;
+    for tx in 0..4 {
+        for plane in 0..2 {
+            for is_inter in 0..2 {
+                for band in 0..6 {
+                    for c in 0..6 {
+                        let row = ctx.coef[tx][plane][is_inter][band][c];
+                        assert_ne!(
+                            row,
+                            [128, 128, 128],
+                            "uniform 128 placeholder at [{tx}][{plane}][{is_inter}][{band}][{c}]"
+                        );
+                        if band == 0 && c >= 3 {
+                            assert_eq!(row, [0, 0, 0]);
+                            pad_rows += 1;
+                        } else {
+                            assert_ne!(row, [0, 0, 0]);
+                            active_rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(pad_rows, 4 * 2 * 2 * 3);
+    assert_eq!(active_rows, 4 * 2 * 2 * (3 + 5 * 6));
+}
