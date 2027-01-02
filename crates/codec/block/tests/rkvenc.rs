@@ -34,8 +34,11 @@ use styx_block::Session;
 use styx_block::bitstream::{annexb_units, unescape};
 use styx_block::h264::ps::{parse_pps, parse_sps};
 use styx_block::rkvenc::{
-    self, EncoderFacts, MISSING, RkvencH264, TAG_READ, TAG_WRITE, scratch_bytes, vepu540_facts,
+    self, EncoderFacts, HwRcConfig, MISSING, RkvencH264, TAG_READ, TAG_WRITE,
+    VEPU580_READ_BACK_BYTES, Vepu540, parse_vepu580_status, ping_pong_scratch_bytes,
+    scratch_bytes, vepu540_facts, vepu580_facts,
 };
+use styx_h264::RateTarget;
 use styx_codec_api::{CodecError, CodecKind, Encoder, FourCc, Registry, Request};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
@@ -645,4 +648,346 @@ fn check_parameter_sets(bytes: &[u8]) {
         shape.deblocking_filter_control_present
     );
     assert_eq!(pps.constrained_intra_pred, shape.constrained_intra_pred);
+}
+
+#[test]
+fn rkjpege_matches_lemnos_rk_mpp_constants() {
+    assert_eq!(
+        styx_block::rkjpege::BLOCK,
+        lemnos_driver_rk_mpp::codec::block_name(Block::JpegEncoder)
+    );
+    assert_eq!(styx_block::rkjpege::TAG_WRITE, lemnos_driver_rk_mpp::codec::TAG_WRITE);
+    assert_eq!(styx_block::rkjpege::TAG_READ, lemnos_driver_rk_mpp::codec::TAG_READ);
+    assert_eq!(
+        usize::from(styx_block::rkjpege::REG_COUNT),
+        Block::JpegEncoder.facts().words()
+    );
+}
+
+#[test]
+fn vepu540_pframes_ping_pong_and_rate_control() {
+    struct VariableStandIn {
+        next_bytes: Arc<Mutex<u32>>,
+    }
+    impl Session for VariableStandIn {
+        fn run(&mut self, _work: &[u8]) -> Result<u32, CodecError> {
+            Err(CodecError::Rejected("expected run_reading".into()))
+        }
+        fn run_reading(&mut self, _work: &[u8], read_back: &mut [u8]) -> Result<u32, CodecError> {
+            read_back.fill(0);
+            let bs = *self.next_bytes.lock().unwrap();
+            let at = 4 * usize::from(ret::st_bsl::BS_LGTH.word - READ_BACK.first);
+            read_back[at..at + 4].copy_from_slice(&bs.to_le_bytes());
+            Ok(4 * u32::from(READ_BACK.count))
+        }
+    }
+
+    let pp_bytes = ping_pong_scratch_bytes(WIDTH, HEIGHT).expect("ping-pong size");
+    let pool: FramePool<usize> =
+        FramePool::host(4, BufferSize::new((pp_bytes as usize).max(16 * 1024), 0)).unwrap();
+    let next_bytes = Arc::new(Mutex::new(1500u32));
+    let nb_clone = Arc::clone(&next_bytes);
+    let facts = vepu540_facts().expect("facts");
+    let target = RateTarget {
+        bits_per_second: 300_000, // 10_000 bits/frame @ 30 fps = 1250 bytes/frame
+        fps: 30.0,
+    };
+    let hw_rc = HwRcConfig::for_target(target, WIDTH, HEIGHT, 16, 44);
+    let mut enc = Vepu540::new(
+        move || Ok(Box::new(VariableStandIn { next_bytes: Arc::clone(&nb_clone) })),
+        facts,
+        (SCRATCH as u32, pp_bytes),
+        28,
+    )
+    .expect("Vepu540")
+    .with_gop(3)
+    .with_rate_control(target)
+    .with_hw_rc(hw_rc);
+
+    let in_lease = pool
+        .acquire_at(
+            0,
+            FrameEntry::new(
+                0,
+                0,
+                nv12(),
+                packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).unwrap(),
+            ),
+        )
+        .unwrap();
+    let bs_fmt = MediaFormat::with_defaults(FourCc::H264, Resolution::new(WIDTH, HEIGHT).unwrap());
+
+    let mut wr_rfp = Vec::new();
+    let mut rd_rfp = Vec::new();
+    let mut qps = Vec::new();
+
+    // Feed oversized frames so Phase 1 RateControl raises QP.
+    *next_bytes.lock().unwrap() = 5000;
+    for i in 0..4u64 {
+        let mut out_lease = pool
+            .acquire_at(
+                1,
+                FrameEntry::new(i, i * 1000, bs_fmt, Layouts::new(&[PlaneLayout::new(0, 8192, 8192)]).unwrap()),
+            )
+            .unwrap();
+        enc.encode(&in_lease, &mut out_lease).expect("encode");
+        qps.push(enc.last_qp());
+        let is_idr = i % 3 == 0;
+        assert_eq!(enc.last_frame_is_idr(), is_idr);
+        assert_eq!(
+            set::reg013::ENC_STND.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            0
+        );
+
+        let refs = enc.registers().stream_refs();
+        let named = |reg: u16| refs.iter().find(|r| r.register == reg).map(|r| r.offset);
+        wr_rfp.push(named(set::reg074::RFPW_H_ADDR.word).expect("RFPW_H"));
+        rd_rfp.push(named(set::reg076::RFPR_H_ADDR.word));
+
+        if is_idr {
+            assert_eq!(
+                set::reg103::NAL_UNIT_TYPE.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                5
+            );
+            assert_eq!(
+                set::reg106::SLI_TYPE.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                2
+            );
+            assert_eq!(
+                set::reg090::COLMV_STOR.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                1
+            );
+            assert_eq!(
+                set::reg090::COLMV_LOAD.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                0
+            );
+            assert!(named(set::reg076::RFPR_H_ADDR.word).is_none());
+        } else {
+            assert_eq!(
+                set::reg103::NAL_UNIT_TYPE.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                1
+            );
+            assert_eq!(
+                set::reg106::SLI_TYPE.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                0
+            );
+            assert_eq!(
+                set::reg089::DLT_FRM_NUM.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                1
+            );
+            assert_eq!(
+                set::reg106::FRM_NUM.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                i as u32
+            );
+            assert_eq!(
+                set::reg107::POC_LSB.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                (i as u32) * 2
+            );
+            assert_eq!(
+                set::reg090::COLMV_STOR.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                1
+            );
+            assert_eq!(
+                set::reg090::COLMV_LOAD.read(Region::Set, enc.registers().words(), 0).unwrap(),
+                1
+            );
+            assert!(named(set::reg079::CMVR_ADDR.word).is_some());
+            assert!(named(set::reg081::DSPR_ADDR.word).is_some());
+        }
+
+        // Phase 2 HW CTU RC registers populated.
+        assert_eq!(
+            set::reg050::RC_EN.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            set::reg050::AQ_EN.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            set::reg051::RC_MIN_QP.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            16
+        );
+        assert_eq!(
+            set::reg051::RC_MAX_QP.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            44
+        );
+        assert_eq!(
+            set::reg052::CTU_EBIT.read(Region::Set, enc.registers().words(), 0).unwrap(),
+            hw_rc.ctu_ebit
+        );
+    }
+
+    // Ping-pong alternation: frame 0 writes slot 0, frame 1 writes slot 1 and reads slot 0,
+    // frame 2 writes slot 0 and reads slot 1, frame 3 (IDR) writes slot 1.
+    assert_eq!(wr_rfp[0], wr_rfp[2]);
+    assert_eq!(wr_rfp[1], wr_rfp[3]);
+    assert_ne!(wr_rfp[0], wr_rfp[1]);
+    assert_eq!(rd_rfp[0], None);
+    assert_eq!(rd_rfp[1], Some(wr_rfp[0]));
+    assert_eq!(rd_rfp[2], Some(wr_rfp[1]));
+    assert_eq!(rd_rfp[3], None);
+    // Oversized frames must push QP upward on the subsequent frame.
+    assert!(qps[2] > qps[1] || qps[3] > qps[0], "expected RC QP increase, got {qps:?}");
+}
+
+#[test]
+fn vepu580_classes_0_to_5_ping_pong_and_class_7_40bit_readback() {
+    use lemnos_contract_codec_block::work::Work;
+    use lemnos_driver_rkvenc::vepu580_h264::{self, VEPU580_CLASSES, pic};
+
+    // 40-bit bs_lgth readback test (> 32 bits).
+    let mut rb = vec![0u8; VEPU580_READ_BACK_BYTES];
+    rb[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // reg4096
+    rb[4..8].copy_from_slice(&((0xab_u32) | (0xbeef_u32 << 16)).to_le_bytes()); // reg4097
+    rb[8 * 4..8 * 4 + 4].copy_from_slice(&0b101u32.to_le_bytes()); // reg4104: st_enc=1, st_sclr=1
+    rb[11 * 4..11 * 4 + 4].copy_from_slice(&((0x55u32 << 3) | 1).to_le_bytes()); // reg4107: ovfl=1, addr=0x55
+    let status = parse_vepu580_status(&rb).expect("parse 40-bit status");
+    assert_eq!(status.bs_lgth, 0xab_1234_5678u64);
+    assert_eq!(status.st_enc, 1);
+    assert!(status.st_sclr);
+    assert!(status.bsbw_ovfl);
+    assert_eq!(status.bsbw_addr, 0x55);
+
+    #[derive(Default)]
+    struct CapturedJob {
+        write_runs: Vec<(u32, Vec<u32>)>,
+        read: Option<(u32, u32)>,
+        refs: Vec<(u32, u32, u32)>,
+    }
+    struct MockVepu580 {
+        log: Arc<Mutex<Vec<CapturedJob>>>,
+        bs_bytes: u32,
+    }
+    impl Session for MockVepu580 {
+        fn run(&mut self, _work: &[u8]) -> Result<u32, CodecError> {
+            Err(CodecError::Rejected("expected run_reading".into()))
+        }
+        fn run_reading(&mut self, work: &[u8], read_back: &mut [u8]) -> Result<u32, CodecError> {
+            let parsed = Work::parse(work).expect("parse work");
+            let mut cap = CapturedJob::default();
+            for r in parsed.refs() {
+                cap.refs.push((r.slot, r.buffer, r.offset));
+            }
+            for (tag, bytes) in parsed.items() {
+                if tag == TAG_WRITE {
+                    let first = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let words: Vec<u32> = bytes[4..]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    cap.write_runs.push((first, words));
+                } else if tag == TAG_READ {
+                    cap.read = Some((
+                        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                    ));
+                }
+            }
+            self.log.lock().unwrap().push(cap);
+            read_back.fill(0);
+            read_back[0..4].copy_from_slice(&self.bs_bytes.to_le_bytes());
+            Ok(VEPU580_READ_BACK_BYTES as u32)
+        }
+    }
+
+    let facts = vepu580_facts().expect("vepu580 facts");
+    let pp_bytes = ping_pong_scratch_bytes(WIDTH, HEIGHT).expect("pp bytes");
+    let pool: FramePool<usize> =
+        FramePool::host(4, BufferSize::new((pp_bytes as usize).max(16 * 1024), 0)).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_clone = Arc::clone(&log);
+    let target = RateTarget {
+        bits_per_second: 600_000,
+        fps: 30.0,
+    };
+    let hw_rc = HwRcConfig::for_target(target, WIDTH, HEIGHT, 18, 42);
+
+    let mut enc = RkvencH264::new(
+        move || {
+            Ok(Box::new(MockVepu580 {
+                log: Arc::clone(&log_clone),
+                bs_bytes: 1200,
+            }))
+        },
+        facts,
+        (SCRATCH as u32, pp_bytes),
+        28,
+    )
+    .expect("RkvencH264::Vepu580")
+    .with_gop(2)
+    .with_rate_control(target)
+    .with_hw_rc(hw_rc);
+    assert!(matches!(enc, RkvencH264::Vepu580(_)));
+
+    let in_lease = pool
+        .acquire_at(
+            0,
+            FrameEntry::new(
+                0,
+                0,
+                nv12(),
+                packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).unwrap(),
+            ),
+        )
+        .unwrap();
+    let bs_fmt = MediaFormat::with_defaults(FourCc::H264, Resolution::new(WIDTH, HEIGHT).unwrap());
+
+    for i in 0..3u64 {
+        let mut out_lease = pool
+            .acquire_at(
+                1,
+                FrameEntry::new(i, i * 1000, bs_fmt, Layouts::new(&[PlaneLayout::new(0, 8192, 8192)]).unwrap()),
+            )
+            .unwrap();
+        enc.encode(&in_lease, &mut out_lease).expect("vepu580 encode");
+        assert_eq!(enc.last_frame_is_idr(), i % 2 == 0);
+    }
+
+    let jobs = log.lock().unwrap();
+    assert_eq!(jobs.len(), 3);
+    for (idx, job) in jobs.iter().enumerate() {
+        // Exact 6 writable classes (0..=5) totaling 1349 words (5396 bytes).
+        assert_eq!(job.write_runs.len(), 6);
+        let mut total_words = 0usize;
+        for (c, (first, words)) in job.write_runs.iter().enumerate() {
+            assert_eq!(*first, u32::from(VEPU580_CLASSES[c].first));
+            assert_eq!(words.len(), usize::from(VEPU580_CLASSES[c].words));
+            total_words += words.len();
+        }
+        assert_eq!(total_words, 1349);
+        assert_eq!(job.read, Some((u32::from(vepu580_h264::READ_BACK.first), u32::from(vepu580_h264::READ_BACK.count))));
+
+        // Confinement checks against Lemnos `regjob_vepu580.rs`:
+        // - reg0021 (`FUNC_EN`): RESETN_HW_EN (bit 1) must be 0.
+        assert_eq!(job.write_runs[0].1[21] & (1 << 1), 0);
+        // - reg0008 (`INT_EN`): watchdog bit 8 must be 0.
+        assert_eq!(job.write_runs[0].1[8] & (1 << 8), 0);
+        // - reg0193 (`DUAL_CORE` = word 193 - 160 = 33 in class 1): must be 0.
+        assert_eq!(job.write_runs[1].1[193 - 160], 0);
+        // - RC class (word 1056 - 1024 = 32) chroma KLUT offset populated, PAR quant bias populated.
+        assert_eq!(job.write_runs[2].1[1057 - 1024] & 0x3ffff, 0x10);
+        assert_eq!(job.write_runs[3].1[1484 - 1472] & 0x3ff, 683);
+
+        // Verify slot alignments enforced per `VEPU580_SLOTS`.
+        for &(slot, _buf, off) in &job.refs {
+            match slot {
+                163..=166 => assert_eq!(off % 4096, 0, "RFP slot {slot} misaligned"),
+                167..=171 => assert_eq!(off % 1024, 0, "CMV/DSP/MEIW slot {slot} misaligned"),
+                172..=174 => assert_eq!(off % 128, 0, "BS ring slot {slot} misaligned"),
+                _ => {}
+            }
+        }
+        let nal = (job.write_runs[1].1[pic::reg0236::NAL_UNIT_TYPE.word as usize - 160] >> pic::reg0236::NAL_UNIT_TYPE.lsb) & 0x1f;
+        let sli = (job.write_runs[1].1[pic::reg0239::SLI_TYPE.word as usize - 160] >> pic::reg0239::SLI_TYPE.lsb) & 0x3;
+        if idx % 2 == 0 {
+            assert_eq!((nal, sli), (5, 2));
+        } else {
+            assert_eq!((nal, sli), (1, 0));
+        }
+    }
+    // Check ping-pong between job 0 (IDR) and job 1 (P).
+    let find_ref = |job: &CapturedJob, slot: u32| job.refs.iter().find(|r| r.0 == slot).map(|r| r.2);
+    assert_eq!(find_ref(&jobs[1], 165), find_ref(&jobs[0], 163)); // RFPR[1] == RFPW[0]
+    assert_ne!(find_ref(&jobs[1], 163), find_ref(&jobs[0], 163)); // RFPW[1] != RFPW[0]
 }

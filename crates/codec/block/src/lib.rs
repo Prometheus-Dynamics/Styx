@@ -33,6 +33,8 @@ pub mod h264;
 pub mod hevc;
 pub mod link;
 pub mod live;
+pub mod mvx;
+pub mod rkjpege;
 pub mod rkvenc;
 pub mod v4l2_jpeg;
 pub mod vp9;
@@ -47,5 +49,8 @@ pub use encode::{
 };
 pub use link::backoff_ns;
 pub use live::LiveSession;
+pub use mvx::{MvxCodec, MvxEncoderConfig, MvxEncoderRunner};
+pub use rkjpege::{RkJpegEncoder, RkJpegFormat, RkJpegParams};
+pub use rkvenc::{HwRcConfig, RkvencH264, Vepu540, Vepu580, Vepu580Status};
 pub use v4l2_jpeg::V4l2JpegEncoder;
 pub use vp9::Vp9Decoder;
