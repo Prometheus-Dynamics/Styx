@@ -111,6 +111,8 @@ pub mod worker;
 
 pub use aaa::AaaStatus;
 pub use access::Access;
+#[cfg(feature = "codec-block")]
+pub use codec_block::CodecDecoder;
 pub use config::{
     CameraConfig, Config, ConfigError, Force, GroupSpec, IspMode, IspOutputSpec, IspPlan,
     ListedBackends, PreviewPlan, PreviewSettings, StatsSampling,

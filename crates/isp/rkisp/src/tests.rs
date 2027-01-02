@@ -5,7 +5,7 @@ use lemnos_contract_camera_isp::{IspJob, NO_BUFFER};
 use lemnos_core::{Decode, Encode, Reader, Writer};
 use styx_settings::IspSettings;
 
-use crate::{Error, Generation, Params, statistics};
+use crate::{Generation, Params, statistics};
 use styx_aaa::Statistics;
 
 #[test]
@@ -24,13 +24,35 @@ fn buffers_are_the_library_layouts() {
 #[test]
 fn isp35_is_refused_and_left_cleared() {
     let mut p = Params::new(Generation::Isp35);
-    let err = p
-        .apply(&IspSettings::neutral(0.0), 0, 640, 480)
-        .expect_err("ISP35 is not mapped");
-    assert!(matches!(err, Error::Unmapped(Generation::Isp35)));
-    assert!(p.as_bytes().iter().all(|&b| b == 0));
+    p.apply(&IspSettings::neutral(0.0), 5, 640, 480)
+        .expect("ISP35 is mapped");
+    let b = p.as_bytes();
+    let ens = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    assert!(Generation::Isp35.accepts_modules(ens));
+    assert_ne!(ens, 0);
+    assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 5);
+
+    // Short buffers are rejected; full-size ISP35 stats buffers decode cleanly.
     let mut out = Statistics::default();
-    assert!(statistics(Generation::Isp35, &[0; 14542], 1, &mut out).is_none());
+    assert!(
+        statistics(
+            Generation::Isp35,
+            &vec![0; styx_lemnos::rkisp::uapi::ISP35_STATS_BYTES - 1],
+            1,
+            &mut out
+        )
+        .is_none()
+    );
+    assert!(
+        statistics(
+            Generation::Isp35,
+            &vec![0; styx_lemnos::rkisp::uapi::ISP35_STATS_BYTES],
+            1,
+            &mut out
+        )
+        .is_some()
+    );
+    assert_eq!(out.colour.zones.len(), 225);
 }
 
 #[test]
