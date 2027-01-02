@@ -63,6 +63,15 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// libcamera's `MIPI_FORMAT_MOD_CSI2_PACKED` (vendor `0x0b`, value 1): MIPI CSI-2 packing of
 /// 10-, 12- and 14-bit samples (RAW10: 4 samples in 5 bytes, RAW12: 2 in 3).
 pub const MIPI_FORMAT_MOD_CSI2_PACKED: u64 = (0x0b << 56) | 1;
+/// `DRM_FORMAT_MOD_VENDOR_AMD`: AMD DRM format modifier vendor prefix (bits 63..56).
+pub const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
+
+/// Returns `true` when `modifier` carries the AMD DRM modifier vendor ID (`0x02`), such as
+/// RDNA2/GFX10 tiled layouts (`0x0200_0000_2080_1b03`).
+#[must_use]
+pub const fn is_amd_modifier(modifier: u64) -> bool {
+    (modifier >> 56) == DRM_FORMAT_MOD_VENDOR_AMD
+}
 
 /// Which `drm_fourcc.h` defines a code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

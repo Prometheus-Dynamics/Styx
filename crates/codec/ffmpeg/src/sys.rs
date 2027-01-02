@@ -265,6 +265,7 @@ pub(crate) struct AvDrmObject {
 
 /// `AVDRMPlaneDescriptor`: `int object_index` at 0, `ptrdiff_t offset` at 8, `ptrdiff_t pitch` at
 /// 16. 24 bytes on LP64.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct AvDrmPlane {
     pub(crate) object_index: c_int,

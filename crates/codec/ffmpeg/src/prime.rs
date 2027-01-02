@@ -63,6 +63,8 @@ pub(crate) struct Described {
     pub(crate) object_fd: RawFd,
     /// The dma-buf's size in bytes.
     pub(crate) object_size: usize,
+    /// The DRM format modifier carried by the backing dma-buf object.
+    pub(crate) modifier: u64,
     pub(crate) format: MediaFormat,
     pub(crate) layouts: Layouts,
 }
@@ -91,9 +93,15 @@ fn layout_message(desc: &AvDrmFrame) -> String {
 
 /// Reads a single-object DRM PRIME descriptor of a `width` x `height` frame.
 ///
-/// Refused (with a reason): a multi-object or multi-layer descriptor, a DRM format and modifier
-/// with no Styx format, planes that do not fit the dma-buf, and, when `cpu_access` is set, a
-/// tiled modifier (the CPU would read the tiles as rows).
+/// Accepts:
+/// - `nb_objects == 1, nb_layers == 1` with any DRM format/modifier in `styx_format::drm::MAPPINGS`.
+/// - `nb_objects == 1, nb_layers == 2` NV12 (layer 0 `R8  `, layer 1 `GR88`, 1 plane each, both in
+///   object 0) with linear or AMD vendor (`0x02`, e.g. RDNA2/GFX10 tiled) modifier, as emitted by
+///   Mesa VA-API on AMD GPUs.
+///
+/// Refused (with a reason): multi-object or unsupported multi-layer descriptors, a DRM format and
+/// modifier with no Styx mapping, planes that do not fit the dma-buf, and, when `cpu_access` is
+/// set, any tiled modifier (the CPU would read tiles as rows).
 pub(crate) fn describe(
     desc: &AvDrmFrame,
     width: u32,
@@ -107,15 +115,7 @@ pub(crate) fn describe(
     {
         return Err(malformed("object or layer count out of range"));
     }
-    if desc.nb_objects != 1 || desc.nb_layers != 1 {
-        return Err(CodecError::Rejected(layout_message(desc)));
-    }
-    let layer = &desc.layers[0];
-    if !(1..=DRM_MAX as c_int).contains(&layer.nb_planes) {
-        return Err(malformed("plane count out of range"));
-    }
-    let planes = &layer.planes[..layer.nb_planes as usize];
-    if planes.iter().any(|plane| plane.object_index != 0) {
+    if desc.nb_objects != 1 {
         return Err(CodecError::Rejected(layout_message(desc)));
     }
     let object = &desc.objects[0];
@@ -123,18 +123,60 @@ pub(crate) fn describe(
         return Err(malformed("object has no descriptor or no size"));
     }
     let modifier = object.format_modifier;
-    let fourcc_bytes = layer.format.to_le_bytes();
-    let code = drm::from_drm(layer.format, modifier).ok_or_else(|| {
-        CodecError::Rejected(format!(
-            "no Styx format for DRM format {} with modifier {modifier:#x}",
-            String::from_utf8_lossy(&fourcc_bytes)
-        ))
-    })?;
+
+    let (code, planes): (FourCc, &[crate::sys::AvDrmPlane]) = match desc.nb_layers {
+        1 => {
+            let layer = &desc.layers[0];
+            if !(1..=DRM_MAX as c_int).contains(&layer.nb_planes) {
+                return Err(malformed("plane count out of range"));
+            }
+            let planes = &layer.planes[..layer.nb_planes as usize];
+            if planes.iter().any(|plane| plane.object_index != 0) {
+                return Err(CodecError::Rejected(layout_message(desc)));
+            }
+            let fourcc_bytes = layer.format.to_le_bytes();
+            let code = drm::from_drm(layer.format, modifier).ok_or_else(|| {
+                CodecError::Rejected(format!(
+                    "no Styx format for DRM format {} with modifier {modifier:#x}",
+                    String::from_utf8_lossy(&fourcc_bytes)
+                ))
+            })?;
+            (code, planes)
+        }
+        2 => {
+            let l0 = &desc.layers[0];
+            let l1 = &desc.layers[1];
+            let is_nv12_layers = l0.nb_planes == 1
+                && l1.nb_planes == 1
+                && l0.format == drm::drm_fourcc(b"R8  ")
+                && l1.format == drm::drm_fourcc(b"GR88")
+                && l0.planes[0].object_index == 0
+                && l1.planes[0].object_index == 0;
+            if !is_nv12_layers {
+                return Err(CodecError::Rejected(layout_message(desc)));
+            }
+            if modifier != drm::DRM_FORMAT_MOD_LINEAR && !drm::is_amd_modifier(modifier) {
+                return Err(CodecError::Rejected(format!(
+                    "no Styx format for 2-layer NV12 (R8/GR88) with modifier {modifier:#x}"
+                )));
+            }
+            // Fall through to build the 2-element plane slice below.
+            (FourCc::NV12, &[])
+        }
+        _ => return Err(CodecError::Rejected(layout_message(desc))),
+    };
+
     if cpu_access && modifier != drm::DRM_FORMAT_MOD_LINEAR {
         return Err(CodecError::Rejected(format!(
             "modifier {modifier:#x} is tiled; CPU access needs a linear layout"
         )));
     }
+    let two_layer_planes = [desc.layers[0].planes[0], desc.layers[1].planes[0]];
+    let planes = if desc.nb_layers == 2 {
+        &two_layer_planes[..]
+    } else {
+        planes
+    };
     let geometry =
         plane_geometry(code, width, height).map_err(|e| CodecError::Rejected(e.to_string()))?;
     if geometry.len() != planes.len() {
@@ -145,6 +187,7 @@ pub(crate) fn describe(
         )));
     }
 
+    let is_amd_tiled = drm::is_amd_modifier(modifier);
     let mut items = [PlaneLayout::default(); MAX_PLANES];
     for (i, (plane, shape)) in planes.iter().zip(geometry.iter()).enumerate() {
         let offset =
@@ -156,11 +199,27 @@ pub(crate) fn describe(
                 shape.row_bytes
             )));
         }
-        let len = pitch * (shape.rows - 1) + shape.row_bytes;
-        let end = offset.saturating_add(len);
-        if end > object.size {
+        if offset >= object.size {
             return Err(CodecError::Rejected(format!(
-                "plane {i} runs to byte {end}, past the {}-byte dma-buf",
+                "plane {i} starts at byte {offset}, past the {}-byte dma-buf",
+                object.size
+            )));
+        }
+        let len = pitch
+            .checked_mul(shape.rows - 1)
+            .and_then(|v| v.checked_add(shape.row_bytes))
+            .ok_or_else(|| malformed("plane size overflow"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| malformed("plane end overflow"))?;
+        if end > object.size {
+            let kind = if is_amd_tiled {
+                "AMD tiled plane"
+            } else {
+                "plane"
+            };
+            return Err(CodecError::Rejected(format!(
+                "{kind} {i} runs to byte {end}, past the {}-byte dma-buf",
                 object.size
             )));
         }
@@ -173,6 +232,7 @@ pub(crate) fn describe(
     Ok(Described {
         object_fd: object.fd,
         object_size: object.size,
+        modifier,
         format: MediaFormat::with_defaults(code, resolution),
         layouts,
     })
@@ -258,6 +318,7 @@ pub(crate) fn resolve<M>(
 pub struct PrimeSink<M = ()> {
     api: Arc<Api>,
     pool: FramePool<M>,
+    capacity: usize,
     buffers: Buffers,
     /// Per buffer: the `AVFrame` holding that dma-buf, null until the buffer is first used.
     frames: Vec<*mut c_void>,
@@ -292,6 +353,7 @@ impl<M: Default> PrimeSink<M> {
         Ok(Self {
             api,
             pool,
+            capacity,
             buffers: Buffers::with_capacity(capacity),
             frames: vec![std::ptr::null_mut(); capacity],
             cpu_access,
@@ -327,7 +389,10 @@ impl<M> PrimeSink<M> {
         expect: FourCc,
         id: u64,
         timestamp_ns: u64,
-    ) -> Result<Decoded<M>, CodecError> {
+    ) -> Result<Decoded<M>, CodecError>
+    where
+        M: Default,
+    {
         // SAFETY: `frame` is a live AVFrame the caller holds; its format and size fields are set.
         let (pix, width, height, data0) = unsafe {
             (
@@ -360,6 +425,22 @@ impl<M> PrimeSink<M> {
                 "decoder produced {}, the descriptor says {expect}",
                 described.format.code
             )));
+        }
+        // Hardware-tiled dma-bufs (e.g. AMD GFX10 64 KiB plane alignment) can have a backing size
+        // and plane span larger than the packed pixel payload. Before any buffer is registered,
+        // expand the pool's payload limit to the dma-buf size so `acquire_at` accepts the exact
+        // hardware plane offsets and pitches without copying or altering layout metadata.
+        if self.buffers.len() == 0
+            && described.modifier != drm::DRM_FORMAT_MOD_LINEAR
+            && let Some(span) = described.layouts.span()
+            && span > self.pool.buffer_size().payload
+            && described.object_size >= span
+        {
+            self.pool = FramePool::with_capacity(
+                BufferSize::new(described.object_size, 0),
+                self.capacity,
+            )
+            .map_err(|e| CodecError::Failed(e.to_string()))?;
         }
         let index = resolve(&self.pool, &mut self.buffers, &described, self.cpu_access)?;
         // `acquire_at` succeeds only when no lease holds the buffer, which is when the AVFrame in
@@ -674,6 +755,116 @@ mod tests {
             panic!("a descriptor with no objects or layers is refused");
         };
         assert!(why.contains("0 object(s) in 0 layer(s)"), "{why}");
+    }
+
+    /// A one-object, two-layer NV12 descriptor (R8 luma layer + GR88 chroma layer).
+    fn nv12_two_layer(
+        fd: RawFd,
+        size: usize,
+        modifier: u64,
+        y_off: isize,
+        y_pitch: isize,
+        uv_off: isize,
+        uv_pitch: isize,
+    ) -> AvDrmFrame {
+        let mut desc = empty_descriptor();
+        desc.nb_objects = 1;
+        desc.objects[0] = AvDrmObject {
+            fd,
+            size,
+            format_modifier: modifier,
+        };
+        desc.nb_layers = 2;
+        desc.layers[0].format = drm_fourcc(b"R8  ");
+        desc.layers[0].nb_planes = 1;
+        desc.layers[0].planes[0] = AvDrmPlane {
+            object_index: 0,
+            offset: y_off,
+            pitch: y_pitch,
+        };
+        desc.layers[1].format = drm_fourcc(b"GR88");
+        desc.layers[1].nb_planes = 1;
+        desc.layers[1].planes[0] = AvDrmPlane {
+            object_index: 0,
+            offset: uv_off,
+            pitch: uv_pitch,
+        };
+        desc
+    }
+
+    #[test]
+    fn nv12_two_layer_linear_descriptor_maps_to_its_planes() {
+        let fd = memfd(NV12_BYTES);
+        let desc = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, DRM_FORMAT_MOD_LINEAR, 0, 64, 3072, 64);
+        let described = describe(&desc, W, H, false).expect("2-layer linear NV12");
+        assert_eq!(described.format.code, FourCc::NV12);
+        assert_eq!(described.layouts.len(), 2);
+        assert_eq!(described.layouts[0], PlaneLayout::new(0, 64, 64 * 47 + 64));
+        assert_eq!(described.layouts[1], PlaneLayout::new(3072, 64, 64 * 23 + 64));
+        // Linear 2-layer NV12 is also safe for CPU access.
+        let described_cpu = describe(&desc, W, H, true).expect("2-layer linear NV12 cpu_access");
+        assert_eq!(described_cpu.format.code, FourCc::NV12);
+    }
+
+    #[test]
+    fn nv12_two_layer_amd_gfx10_tiled_policy() {
+        const AMD_GFX10_MOD: u64 = 0x0200_0000_2080_1b03;
+        const TILED_SIZE: usize = 131072;
+        assert!(drm::is_amd_modifier(AMD_GFX10_MOD));
+        let fd = memfd(TILED_SIZE);
+        // Exact layout observed on AMD Radeon RX 6800 XT (Navi 21), Mesa 26.3.1 VA-API at 256x192.
+        let desc = nv12_two_layer(fd.as_raw_fd(), TILED_SIZE, AMD_GFX10_MOD, 0, 256, 65536, 512);
+        let described =
+            describe(&desc, 256, 192, false).expect("AMD GFX10 2-layer NV12 accepted zero-copy");
+        assert_eq!(described.format.code, FourCc::NV12);
+        assert_eq!(described.modifier, AMD_GFX10_MOD);
+        assert_eq!(described.object_size, TILED_SIZE);
+        assert_eq!(described.layouts[0], PlaneLayout::new(0, 256, 256 * 191 + 256));
+        assert_eq!(described.layouts[1], PlaneLayout::new(65536, 512, 512 * 95 + 256));
+
+        // Tiled layout must be rejected when cpu_access == true.
+        let Err(CodecError::Rejected(why)) = describe(&desc, 256, 192, true) else {
+            panic!("AMD GFX10 tiled frame must be refused for CPU access");
+        };
+        assert!(why.contains("tiled"), "{why}");
+    }
+
+    #[test]
+    fn nv12_two_layer_invalid_combos_rejected() {
+        let fd = memfd(NV12_BYTES);
+        // Wrong layer format (BG24 instead of R8).
+        let mut wrong_fmt = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, DRM_FORMAT_MOD_LINEAR, 0, 64, 3072, 64);
+        wrong_fmt.layers[0].format = drm_fourcc(b"BG24");
+        assert!(matches!(describe(&wrong_fmt, W, H, false), Err(CodecError::Rejected(_))));
+
+        // Swapped layer order (GR88 then R8).
+        let mut swapped = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, DRM_FORMAT_MOD_LINEAR, 0, 64, 3072, 64);
+        swapped.layers[0].format = drm_fourcc(b"GR88");
+        swapped.layers[1].format = drm_fourcc(b"R8  ");
+        assert!(matches!(describe(&swapped, W, H, false), Err(CodecError::Rejected(_))));
+
+        // Layer 0 claims 2 planes.
+        let mut two_planes = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, DRM_FORMAT_MOD_LINEAR, 0, 64, 3072, 64);
+        two_planes.layers[0].nb_planes = 2;
+        assert!(matches!(describe(&two_planes, W, H, false), Err(CodecError::Rejected(_))));
+
+        // Layer 1 references object_index 1.
+        let mut obj1 = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, DRM_FORMAT_MOD_LINEAR, 0, 64, 3072, 64);
+        obj1.layers[1].planes[0].object_index = 1;
+        assert!(matches!(describe(&obj1, W, H, false), Err(CodecError::Rejected(_))));
+
+        // Non-AMD vendor tiled modifier (Intel vendor 0x01).
+        let intel_mod = 0x0100_0000_0000_0001;
+        let bad_mod = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, intel_mod, 0, 64, 3072, 64);
+        assert!(matches!(describe(&bad_mod, W, H, false), Err(CodecError::Rejected(_))));
+
+        // DRM_FORMAT_MOD_INVALID.
+        let inv_mod = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, drm::DRM_FORMAT_MOD_INVALID, 0, 64, 3072, 64);
+        assert!(matches!(describe(&inv_mod, W, H, false), Err(CodecError::Rejected(_))));
+
+        // Plane running past dma-buf size (AMD tiled).
+        let short_amd = nv12_two_layer(fd.as_raw_fd(), NV12_BYTES, 0x0200_0000_2080_1b03, 0, 256, 65536, 512);
+        assert!(matches!(describe(&short_amd, 256, 192, false), Err(CodecError::Rejected(_))));
     }
 
     /// The sink end to end on FFmpeg's `AVFrame`s, with no decoder: each test frame is an

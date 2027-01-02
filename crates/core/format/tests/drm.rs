@@ -273,3 +273,12 @@ fn x24_byte_order() {
     assert_eq!(O::Rgbx.channels(), &[C::Red, C::Green, C::Blue, C::Padding]);
     assert_eq!(to_drm(FourCc::XB24), Some(DrmFormat::linear(b"XB24")));
 }
+
+#[test]
+fn amd_modifier_vendor_check() {
+    assert_eq!(DRM_FORMAT_MOD_VENDOR_AMD, 0x02);
+    assert!(is_amd_modifier(0x0200_0000_2080_1b03));
+    assert!(!is_amd_modifier(DRM_FORMAT_MOD_LINEAR));
+    assert!(!is_amd_modifier(DRM_FORMAT_MOD_INVALID));
+    assert!(!is_amd_modifier(MIPI_FORMAT_MOD_CSI2_PACKED));
+}

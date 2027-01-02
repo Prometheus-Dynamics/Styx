@@ -545,7 +545,7 @@ impl FfmpegVaapiDecoder {
 
     /// Maps `self.hw_frame` (VA-API) to `self.drm_frame` (`AV_PIX_FMT_DRM_PRIME`) using
     /// `AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT` and passes it straight to `sink`.
-    fn try_map_to_prime<M>(
+    fn try_map_to_prime<M: Default>(
         &mut self,
         sink: &mut PrimeSink<M>,
         id: u64,
@@ -652,7 +652,7 @@ impl FfmpegVaapiDecoder {
 
     /// Decodes `input` into a zero-copy DRM-PRIME lease via `sink`. Returns an error if
     /// `av_hwframe_map` or `sink` rejects the frame.
-    pub fn decode_prime<M>(
+    pub fn decode_prime<M: Default>(
         &mut self,
         input: &FrameLease<M>,
         sink: &mut PrimeSink<M>,
@@ -680,7 +680,7 @@ impl FfmpegVaapiDecoder {
     /// Decodes `input`, trying zero-copy `av_hwframe_map(DRM_PRIME | DIRECT)` into `sink` first,
     /// and falling back to `av_hwframe_transfer_data` NV12 into `fallback_output` if mapping or
     /// sink acceptance fails (e.g. multi-layer/tiled AMD DRM-PRIME exports).
-    pub fn decode_prime_or_nv12<M>(
+    pub fn decode_prime_or_nv12<M: Default>(
         &mut self,
         input: &FrameLease<M>,
         sink: &mut PrimeSink<M>,

@@ -476,7 +476,7 @@ impl FfmpegDecoder {
     ///
     /// Errors when the decoder's frame is not DRM PRIME (a software decoder, or a frame the
     /// descriptor cannot describe as one object). The frame is then dropped, and nothing is held.
-    pub fn decode_prime<M>(
+    pub fn decode_prime<M: Default>(
         &mut self,
         input: &FrameLease<M>,
         sink: &mut PrimeSink<M>,

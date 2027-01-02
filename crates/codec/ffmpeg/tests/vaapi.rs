@@ -4,13 +4,14 @@
 #![cfg(all(feature = "ffmpeg", target_os = "linux"))]
 
 use std::path::Path;
+use std::process::Command;
 
 use styx_codec_api::{CodecError, CodecKind, Registry, Request};
 use styx_format::{FourCc, MediaFormat, Resolution, plane_geometry};
-use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, PlaneLayout, packed_layouts};
+use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, MemoryKind, PlaneLayout, packed_layouts};
 use styx_ffmpeg::{
-    FOURCC_AV01, FOURCC_VP90, VaapiDecodeOutcome, VaapiEncoderConfig, discover_render_nodes,
-    open_vaapi_decoder, open_vaapi_encoder, vaapi_available,
+    COPY_FROM_FFMPEG, Decoded, FOURCC_AV01, FOURCC_VP90, VaapiDecodeOutcome, VaapiEncoderConfig,
+    discover_render_nodes, open_vaapi_decoder, open_vaapi_encoder, vaapi_available,
 };
 
 const WIDTH: u32 = 256;
@@ -216,6 +217,10 @@ fn run_vaapi_round_trip(codec: FourCc, bitrate: Option<i64>, qp: Option<i32>) {
             "{codec} frame {matched} (pts={pts}) luma MAD too high: {mad:.2}"
         );
     };
+    let is_amd = device
+        .file_name()
+        .and_then(|n| std::fs::read_to_string(format!("/sys/class/drm/{}/device/vendor", n.to_string_lossy())).ok())
+        .is_some_and(|v| v.trim() == "0x1002");
     for (_idx, _pts_ns, pkt) in &packets {
         let mut out = out_pool
             .acquire(FrameEntry::new(
@@ -229,15 +234,22 @@ fn run_vaapi_round_trip(codec: FourCc, bitrate: Option<i64>, qp: Option<i32>) {
             .decode_prime_or_nv12(pkt, &mut sink, &mut out)
             .expect("decode_prime_or_nv12")
         {
-            VaapiDecodeOutcome::Prime(decoded) => {
+            VaapiDecodeOutcome::Prime(Decoded::Frame(lease)) => {
+                assert_eq!(lease.format().code, FourCc::NV12);
+                assert_eq!(lease.format().resolution, res);
+                assert_eq!(lease.memory_kind(), MemoryKind::Dmabuf);
+                assert!(lease.memory().fd().is_some());
                 prime_count += 1;
                 decoded_count += 1;
-                let _ = decoded;
+                drop(lease);
+            }
+            VaapiDecodeOutcome::Prime(Decoded::Held { index }) => {
+                panic!("{codec} unexpectedly held buffer {index} when leases were dropped");
             }
             VaapiDecodeOutcome::CopiedNv12 { fallback_reason } => {
                 if fallback_count == 0 {
                     eprintln!(
-                        "{codec} DRM-PRIME fell back to NV12 transfer as expected: {fallback_reason}"
+                        "{codec} DRM-PRIME fell back to NV12 transfer: {fallback_reason}"
                     );
                 }
                 fallback_count += 1;
@@ -264,9 +276,20 @@ fn run_vaapi_round_trip(codec: FourCc, bitrate: Option<i64>, qp: Option<i32>) {
         decoded_count += 1;
     }
     eprintln!(
-        "{codec} VA-API decoded {decoded_count}/{} frame(s) (prime={prime_count}, nv12_fallback={fallback_count}, max_mad={max_mad:.2})",
-        packets.len()
+        "{codec} VA-API decoded {decoded_count}/{} frame(s) (prime={prime_count}, nv12_fallback={fallback_count}, buffers={}, max_mad={max_mad:.2})",
+        packets.len(),
+        sink.buffers()
     );
+    if is_amd {
+        assert_eq!(
+            fallback_count, 0,
+            "{codec} AMD VA-API should deliver zero-copy DRM-PRIME frames without NV12 fallback"
+        );
+        assert!(
+            prime_count > 0 && sink.buffers() > 0,
+            "{codec} AMD VA-API should return Decoded::Frame leases from PrimeSink"
+        );
+    }
     assert_eq!(
         decoded_count,
         packets.len(),
@@ -333,6 +356,250 @@ fn unsupported_vaapi_encoder_reports_unavailable_cleanly() {
                 );
             }
             Err(other) => panic!("unexpected error for {codec} VA-API encode: {other}"),
+        }
+    }
+}
+
+/// Live VA-API zero-copy decode proof: encodes a short H.264/HEVC elementary stream via
+/// `h264_vaapi`/`hevc_vaapi`, decodes via `PrimeSink` (`cpu_access = false`) verifying zero
+/// `COPY_FROM_FFMPEG` readback copies, and checks pixel parity of the exact same bitstream
+/// between VA-API decode (`decode_nv12`) and `ffmpeg` software decode.
+#[test]
+fn vaapi_prime_zero_copy_and_sw_decode_parity() {
+    let Some(device) = require_vaapi("VA-API zero-copy PrimeSink + SW parity") else {
+        return;
+    };
+    let is_amd = device
+        .file_name()
+        .and_then(|n| {
+            std::fs::read_to_string(format!(
+                "/sys/class/drm/{}/device/vendor",
+                n.to_string_lossy()
+            ))
+            .ok()
+        })
+        .is_some_and(|v| v.trim() == "0x1002");
+    if !is_amd {
+        styx_frame::not_run::not_run(
+            "ffmpeg-vaapi",
+            "vaapi_prime_zero_copy_and_sw_decode_parity",
+            "host render node is not AMD",
+        );
+        return;
+    }
+    let has_ffmpeg_cli = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let res = Resolution::new(WIDTH, HEIGHT).unwrap();
+    let scratch = std::env::temp_dir().join(format!(
+        "styx-vaapi-prime-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch).expect("create scratch dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(scratch.clone());
+
+    for (codec, ext, bitrate, qp) in [
+        (FourCc::H264, "h264", Some(2_000_000), None),
+        (FourCc::HEVC, "hevc", None, Some(24)),
+    ] {
+        let raw_pool = FramePool::host(FRAME_COUNT + 2, BufferSize::new(NV12_BYTES, 0)).unwrap();
+        let pkt_pool = FramePool::host(FRAME_COUNT + 2, BufferSize::new(1 << 20, 0)).unwrap();
+        let out_pool = FramePool::host(FRAME_COUNT + 2, BufferSize::new(NV12_BYTES, 0)).unwrap();
+
+        let cfg = VaapiEncoderConfig {
+            device_path: Some(device.clone()),
+            gop_size: FRAME_COUNT as i32,
+            max_b_frames: 0,
+            bit_rate: bitrate,
+            rc_max_rate: bitrate.map(|b| b * 2),
+            rc_buffer_size: bitrate.map(|b| b as i32),
+            qp,
+            time_base: (1, 1_000_000_000),
+            initial_pool_size: 8,
+        };
+        let mut encoder = open_vaapi_encoder(FourCc::NV12, codec, cfg).expect("open vaapi encoder");
+        let mut packets = Vec::new();
+        let mut bitstream = Vec::new();
+        for i in 0..FRAME_COUNT {
+            let input = make_nv12_frame(&raw_pool, i as u64 + 1, (i as u64 + 1) * 33_333_333, i as u32);
+            let mut pkt = pkt_pool
+                .acquire(FrameEntry::new(
+                    0,
+                    0,
+                    MediaFormat::with_defaults(codec, res),
+                    styx_frame::Layouts::new(&[PlaneLayout::new(0, 0, 1 << 20)]).unwrap(),
+                ))
+                .unwrap();
+            if encoder.encode_nv12(&input, &mut pkt).expect("encode_nv12") {
+                let len = pkt.layouts()[0].len;
+                let data = pkt.read().unwrap().plane(0).unwrap().data[..len].to_vec();
+                bitstream.extend_from_slice(&data);
+                packets.push(pkt);
+            }
+        }
+        loop {
+            let mut pkt = pkt_pool
+                .acquire(FrameEntry::new(
+                    0,
+                    0,
+                    MediaFormat::with_defaults(codec, res),
+                    styx_frame::Layouts::new(&[PlaneLayout::new(0, 0, 1 << 20)]).unwrap(),
+                ))
+                .unwrap();
+            if !encoder.flush(&mut pkt).expect("encoder flush") {
+                break;
+            }
+            let len = pkt.layouts()[0].len;
+            let data = pkt.read().unwrap().plane(0).unwrap().data[..len].to_vec();
+            bitstream.extend_from_slice(&data);
+            packets.push(pkt);
+        }
+        assert!(!packets.is_empty(), "{codec} encoder produced no packets");
+
+        // 1. Live zero-copy PrimeSink decode (must emit Decoded::Frame with zero COPY_FROM_FFMPEG).
+        let mut prime_dec =
+            open_vaapi_decoder(codec, FourCc::NV12, Some(&device)).expect("open prime decoder");
+        let mut sink = prime_dec
+            .prime_sink::<()>(NV12_BYTES, 8, false)
+            .expect("prime sink");
+        let copies_before = COPY_FROM_FFMPEG.copies();
+        let bytes_before = COPY_FROM_FFMPEG.bytes();
+        let mut prime_frames = 0usize;
+        for pkt in &packets {
+            match prime_dec.decode_prime(pkt, &mut sink) {
+                Ok(Decoded::Frame(lease)) => {
+                    assert_eq!(lease.format().code, FourCc::NV12);
+                    assert_eq!(lease.format().resolution, res);
+                    assert_eq!(lease.memory_kind(), MemoryKind::Dmabuf);
+                    assert!(lease.memory().fd().is_some());
+                    prime_frames += 1;
+                    drop(lease);
+                }
+                Ok(Decoded::Held { index }) => {
+                    panic!("{codec} buffer {index} held unexpectedly");
+                }
+                Err(CodecError::Rejected(why)) if why.contains("EAGAIN") => {}
+                Err(other) => panic!("{codec} decode_prime failed: {other}"),
+            }
+        }
+        let copy_delta = COPY_FROM_FFMPEG.copies().saturating_sub(copies_before);
+        let bytes_delta = COPY_FROM_FFMPEG.bytes().saturating_sub(bytes_before);
+        eprintln!(
+            "{codec} zero-copy decode_prime: {prime_frames}/{} frame(s), buffers={}, COPY_FROM_FFMPEG delta={copy_delta} copies / {bytes_delta} bytes",
+            packets.len(),
+            sink.buffers()
+        );
+        assert!(prime_frames > 0, "{codec} produced zero DRM-PRIME frames");
+        assert!(sink.buffers() > 0, "{codec} registered zero dma-bufs");
+        assert_eq!(
+            copy_delta, 0,
+            "{codec} decode_prime must not record any COPY_FROM_FFMPEG copy"
+        );
+        assert_eq!(
+            bytes_delta, 0,
+            "{codec} decode_prime must not record any COPY_FROM_FFMPEG bytes"
+        );
+
+        // 2. Frame parity of the exact same bitstream against `ffmpeg` software decode.
+        if has_ffmpeg_cli {
+            let es_path = scratch.join(format!("clip.{ext}"));
+            let sw_path = scratch.join(format!("sw_{ext}.nv12"));
+            std::fs::write(&es_path, &bitstream).expect("write elementary stream");
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    es_path.to_str().unwrap(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    sw_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("run ffmpeg software decode");
+            assert!(status.success(), "ffmpeg sw decode failed for {codec}");
+            let sw_bytes = std::fs::read(&sw_path).expect("read sw nv12");
+            let sw_frame_count = sw_bytes.len() / NV12_BYTES;
+            assert!(sw_frame_count > 0, "ffmpeg sw decode produced 0 frames for {codec}");
+
+            let mut vaapi_dec =
+                open_vaapi_decoder(codec, FourCc::NV12, Some(&device)).expect("open nv12 decoder");
+            let mut hw_frames: Vec<Vec<u8>> = Vec::new();
+            let extract = |lease: &FrameLease| -> Vec<u8> {
+                let r = lease.read().unwrap();
+                let mut out = Vec::with_capacity(NV12_BYTES);
+                let g = plane_geometry(FourCc::NV12, WIDTH, HEIGHT).unwrap();
+                for (i, shape) in g.iter().enumerate() {
+                    let p = r.plane(i).unwrap();
+                    for row in 0..shape.rows {
+                        out.extend_from_slice(p.row_bytes(row, shape.row_bytes).unwrap());
+                    }
+                }
+                out
+            };
+            for pkt in &packets {
+                let mut out = out_pool
+                    .acquire(FrameEntry::new(
+                        0,
+                        0,
+                        MediaFormat::with_defaults(FourCc::NV12, res),
+                        packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).unwrap(),
+                    ))
+                    .unwrap();
+                if vaapi_dec.decode_nv12(pkt, &mut out).expect("decode_nv12") {
+                    hw_frames.push(extract(&out));
+                }
+            }
+            loop {
+                let mut out = out_pool
+                    .acquire(FrameEntry::new(
+                        0,
+                        0,
+                        MediaFormat::with_defaults(FourCc::NV12, res),
+                        packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).unwrap(),
+                    ))
+                    .unwrap();
+                if !vaapi_dec.flush_nv12(&mut out).expect("flush_nv12") {
+                    break;
+                }
+                hw_frames.push(extract(&out));
+            }
+            let compared = hw_frames.len().min(sw_frame_count);
+            assert!(compared > 0, "{codec} no frames to compare");
+            let mut max_mad = 0.0f64;
+            for idx in 0..compared {
+                let sw_slice = &sw_bytes[idx * NV12_BYTES..(idx + 1) * NV12_BYTES];
+                let sum: u64 = hw_frames[idx]
+                    .iter()
+                    .zip(sw_slice)
+                    .map(|(a, b)| a.abs_diff(*b) as u64)
+                    .sum();
+                let mad = sum as f64 / NV12_BYTES as f64;
+                max_mad = max_mad.max(mad);
+            }
+            eprintln!(
+                "{codec} VA-API vs ffmpeg SW decode parity: {compared} frame(s), max_nv12_mad={max_mad:.4}"
+            );
+            assert!(
+                max_mad < 1.0,
+                "{codec} VA-API vs SW decode MAD too high: {max_mad:.4}"
+            );
         }
     }
 }
