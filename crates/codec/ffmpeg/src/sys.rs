@@ -7,13 +7,10 @@
 //!
 //! - `AVFrame` (libavutil 60, FFmpeg 8.x): `data[8]` at 0 (8-byte pointers), `linesize[8]` at 64
 //!   (`int`s), `extended_data` at 96, `width` at 104, `height` at 108, `nb_samples` at 112,
-//!   `format` at 116. Frames are allocated only with `av_frame_alloc`.
+//!   `format` at 116, `pict_type` at 120, `sample_aspect_ratio` at 124, `pts` at 136 (`int64`).
+//!   Frames are allocated only with `av_frame_alloc`.
 //! - `AVPacket` (libavcodec 62, FFmpeg 8.x): `buf` at 0, `pts` at 8 (`int64`), `dts` at 16,
 //!   `data` at 24, `size` at 32 (`int`). Packets are allocated only with `av_packet_alloc`.
-//!
-//! The frame's own `pts` is not used: its offset is outside this list. A frame's timestamp is the
-//! lease it came from, which is exact for the one-packet-in, one-frame-out calls this backend
-//! makes. A codec that reorders frames would need the frame's pts (a later PR).
 //!
 //! A DRM PRIME frame's `data[0]` is an `AVDRMFrameDescriptor` ([`AvDrmFrame`]), laid out by hand
 //! below for libavutil 60 with the same care.
@@ -28,6 +25,9 @@ pub(crate) const FRAME_LINESIZE: usize = 64;
 pub(crate) const FRAME_WIDTH: usize = 104;
 pub(crate) const FRAME_HEIGHT: usize = 108;
 pub(crate) const FRAME_FORMAT: usize = 116;
+pub(crate) const FRAME_PTS: usize = 136;
+
+pub(crate) const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 pub(crate) const PACKET_PTS: usize = 8;
 pub(crate) const PACKET_DATA: usize = 24;
@@ -71,6 +71,21 @@ pub(crate) unsafe fn write_int(base: *mut c_void, offset: usize, value: c_int) {
             .add(offset)
             .cast::<c_int>()
             .write_unaligned(value)
+    }
+}
+
+/// Reads the `i64` at `offset`.
+///
+/// # Safety
+///
+/// As [`read_int`], for an `i64`.
+pub(crate) unsafe fn read_i64(base: *const c_void, offset: usize) -> i64 {
+    // SAFETY: as in `read_int`.
+    unsafe {
+        base.cast::<u8>()
+            .add(offset)
+            .cast::<i64>()
+            .read_unaligned()
     }
 }
 

@@ -19,10 +19,37 @@ use styx_frame::{CopyCounter, FrameEntry, FrameLease, PlaneLayout};
 use crate::api::{Api, error_text};
 use crate::prime::{Decoded, PrimeSink};
 use crate::sys::{
-    ERR_EAGAIN, FRAME_DATA, FRAME_FORMAT, FRAME_HEIGHT, FRAME_LINESIZE, FRAME_WIDTH, PACKET_DATA,
-    PACKET_PTS, PACKET_SIZE, PIX_GRAY8, PIX_NV12, PIX_YUV420P, PIX_YUVJ420P, PIX_YUYV422, read_int,
-    read_ptr, write_i64, write_int,
+    AV_NOPTS_VALUE, ERR_EAGAIN, FRAME_DATA, FRAME_FORMAT, FRAME_HEIGHT, FRAME_LINESIZE, FRAME_PTS,
+    FRAME_WIDTH, PACKET_DATA, PACKET_PTS, PACKET_SIZE, PIX_GRAY8, PIX_NV12, PIX_YUV420P,
+    PIX_YUVJ420P, PIX_YUYV422, read_i64, read_int, read_ptr, write_i64, write_int,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveStatus {
+    Ready,
+    Again,
+    Err(c_int),
+}
+
+const fn classify_receive_code(got: c_int) -> ReceiveStatus {
+    if got == ERR_EAGAIN {
+        ReceiveStatus::Again
+    } else if got < 0 {
+        ReceiveStatus::Err(got)
+    } else {
+        ReceiveStatus::Ready
+    }
+}
+
+/// Preserves the FFmpeg `pts` when set and non-negative, falling back to the input lease's
+/// timestamp when `AV_NOPTS_VALUE` or negative.
+const fn resolve_pts(pts: i64, fallback_ns: u64) -> u64 {
+    if pts == AV_NOPTS_VALUE || pts < 0 {
+        fallback_ns
+    } else {
+        pts as u64
+    }
+}
 
 /// Bytes copied from a Styx lease into FFmpeg's frames or packets.
 pub static COPY_TO_FFMPEG: CopyCounter = CopyCounter::new("styx-ffmpeg: lease into FFmpeg");
@@ -308,9 +335,13 @@ impl<M> Decoder<M> for FfmpegDecoder {
         input: &FrameLease<M>,
         output: &mut FrameLease<M>,
     ) -> Result<(), CodecError> {
-        self.send_receive(input)?;
+        let Some(pts_ns) = self.send_receive(input)? else {
+            return Err(CodecError::Rejected(
+                "decoder has no frame for this packet yet (EAGAIN)".into(),
+            ));
+        };
         let frame = self.session.frame;
-        let result = self.take_frame(output, frame, input);
+        let result = self.take_frame(output, frame, input, pts_ns);
         // SAFETY: the frame is this session's; unref releases what the decoder gave it.
         unsafe { (self.session.api.util.av_frame_unref)(frame) };
         result
@@ -318,9 +349,10 @@ impl<M> Decoder<M> for FfmpegDecoder {
 }
 
 impl FfmpegDecoder {
-    /// Sends `input`'s bitstream as one packet and receives the frame it produced into the
-    /// session's frame, which the caller then takes (or unrefs).
-    fn send_receive<M>(&mut self, input: &FrameLease<M>) -> Result<(), CodecError> {
+    /// Sends `input`'s bitstream as one packet and receives a decoded frame into the session's
+    /// frame. Returns `Ok(Some(pts_ns))` when a frame is ready (preserving `pkt.pts -> frame.pts`),
+    /// or `Ok(None)` when FFmpeg returns `EAGAIN` (needs more input before emitting a frame).
+    fn send_receive<M>(&mut self, input: &FrameLease<M>) -> Result<Option<u64>, CodecError> {
         let api = self.session.api.clone();
         let (ctx, frame, packet) = (self.session.ctx, self.session.frame, self.session.packet);
 
@@ -365,15 +397,15 @@ impl FfmpegDecoder {
 
         // SAFETY: `ctx` is open and `frame` is this session's frame.
         let got = unsafe { (api.codec.avcodec_receive_frame)(ctx, frame) };
-        if got == ERR_EAGAIN {
-            return Err(CodecError::Failed(
-                "decoder has no frame for this packet yet".into(),
-            ));
+        match classify_receive_code(got) {
+            ReceiveStatus::Ready => {
+                // SAFETY: `frame` holds the frame just received; `pts` is at FRAME_PTS.
+                let pts = unsafe { read_i64(frame, FRAME_PTS) };
+                Ok(Some(resolve_pts(pts, input.timestamp_ns())))
+            }
+            ReceiveStatus::Again => Ok(None),
+            ReceiveStatus::Err(code) => Err(CodecError::Failed(error_text(&api, code))),
         }
-        if got < 0 {
-            return Err(CodecError::Failed(error_text(&api, got)));
-        }
-        Ok(())
     }
 }
 
@@ -383,6 +415,7 @@ impl FfmpegDecoder {
         output: &mut FrameLease<M>,
         frame: *mut c_void,
         input: &FrameLease<M>,
+        pts_ns: u64,
     ) -> Result<(), CodecError> {
         // SAFETY: `frame` holds the frame just received, so its size and format fields are set.
         let (width, height, pix) = unsafe {
@@ -414,13 +447,7 @@ impl FfmpegDecoder {
         }
         // SAFETY: the frame's planes are valid for this geometry, per the decoder's output.
         unsafe { copy_out_of_frame(frame, output, code, width, height)? };
-        // The timestamp is the input's: one packet in, one frame out (see `sys`).
-        let entry = FrameEntry::new(
-            input.id(),
-            input.timestamp_ns(),
-            *output.format(),
-            *output.layouts(),
-        );
+        let entry = FrameEntry::new(input.id(), pts_ns, *output.format(), *output.layouts());
         output
             .set_entry(entry)
             .map_err(|e| CodecError::Failed(e.to_string()))
@@ -454,14 +481,13 @@ impl FfmpegDecoder {
         input: &FrameLease<M>,
         sink: &mut PrimeSink<M>,
     ) -> Result<Decoded<M>, CodecError> {
-        self.send_receive(input)?;
+        let Some(pts_ns) = self.send_receive(input)? else {
+            return Err(CodecError::Rejected(
+                "decoder has no frame for this packet yet (EAGAIN)".into(),
+            ));
+        };
         let frame = self.session.frame;
-        let result = sink.accept(
-            frame,
-            self.descriptor.output,
-            input.id(),
-            input.timestamp_ns(),
-        );
+        let result = sink.accept(frame, self.descriptor.output, input.id(), pts_ns);
         // SAFETY: the frame is this session's. When the sink took it the frame is already empty
         // and this is a no-op; otherwise it releases what the decoder gave.
         unsafe { (self.session.api.util.av_frame_unref)(frame) };
@@ -558,6 +584,7 @@ impl<M> Encoder<M> for FfmpegEncoder {
             write_int(frame, FRAME_WIDTH, width as c_int);
             write_int(frame, FRAME_HEIGHT, height as c_int);
             write_int(frame, FRAME_FORMAT, pix);
+            write_i64(frame, FRAME_PTS, input.timestamp_ns() as i64);
         }
         // SAFETY: `frame` is this session's. The first frame gets buffers from FFmpeg; later
         // frames reuse them when FFmpeg holds no other reference.
@@ -583,19 +610,21 @@ impl<M> Encoder<M> for FfmpegEncoder {
         unsafe { (api.codec.av_packet_unref)(packet) };
         // SAFETY: `ctx` is open and `packet` is this session's packet.
         let got = unsafe { (api.codec.avcodec_receive_packet)(ctx, packet) };
-        if got == ERR_EAGAIN {
-            return Err(CodecError::Failed(
-                "encoder has no packet for this frame yet".into(),
-            ));
+        match classify_receive_code(got) {
+            ReceiveStatus::Ready => {}
+            ReceiveStatus::Again => {
+                return Err(CodecError::Rejected(
+                    "encoder has no packet for this frame yet (EAGAIN)".into(),
+                ));
+            }
+            ReceiveStatus::Err(code) => return Err(CodecError::Failed(error_text(&api, code))),
         }
-        if got < 0 {
-            return Err(CodecError::Failed(error_text(&api, got)));
-        }
-        // SAFETY: the packet is valid until unref; its size and data are set by the encoder.
-        let (size, data) = unsafe {
+        // SAFETY: the packet is valid until unref; its size, data and pts are set by the encoder.
+        let (size, data, packet_pts) = unsafe {
             (
                 read_int(packet, PACKET_SIZE).max(0) as usize,
                 read_ptr(packet, PACKET_DATA) as *const u8,
+                read_i64(packet, PACKET_PTS),
             )
         };
         let result = (|| {
@@ -620,14 +649,51 @@ impl<M> Encoder<M> for FfmpegEncoder {
         COPY_FROM_FFMPEG.record(size);
 
         let layouts = packet_layout(size)?;
+        let pts_ns = resolve_pts(packet_pts, input.timestamp_ns());
         output
             .set_entry(FrameEntry::new(
                 input.id(),
-                input.timestamp_ns(),
+                pts_ns,
                 *output.format(),
                 layouts,
             ))
             .map_err(|e| CodecError::Failed(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_status_treats_eagain_as_again_not_failure() {
+        assert_eq!(classify_receive_code(0), ReceiveStatus::Ready);
+        assert_eq!(classify_receive_code(ERR_EAGAIN), ReceiveStatus::Again);
+        assert_eq!(classify_receive_code(-22), ReceiveStatus::Err(-22));
+    }
+
+    #[test]
+    fn resolve_pts_preserves_valid_pts_and_falls_back_on_nopts() {
+        assert_eq!(resolve_pts(987_654_321, 111), 987_654_321);
+        assert_eq!(resolve_pts(0, 111), 0);
+        assert_eq!(resolve_pts(AV_NOPTS_VALUE, 111), 111);
+        assert_eq!(resolve_pts(-5, 111), 111);
+    }
+
+    #[test]
+    fn av_frame_pts_offset_matches_loaded_libavutil() {
+        let Ok(api) = crate::api::load(&[]) else {
+            return;
+        };
+        // SAFETY: alloc/free are called on a fresh AVFrame owned by this test.
+        unsafe {
+            let mut frame = (api.util.av_frame_alloc)();
+            assert!(!frame.is_null());
+            assert_eq!(read_i64(frame, FRAME_PTS), AV_NOPTS_VALUE);
+            write_i64(frame, FRAME_PTS, 42_000_000);
+            assert_eq!(read_i64(frame, FRAME_PTS), 42_000_000);
+            (api.util.av_frame_free)(&mut frame);
+        }
     }
 }
 

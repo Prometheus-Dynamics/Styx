@@ -341,6 +341,9 @@ pub struct VeJobSpec {
     pub basic_bits: u32,
     /// Starting bit offset inside the bitstream buffer (`vle`).
     pub vle_offset_bits: u32,
+    /// `idr_pic_id` emitted in the IDR slice header (toggle `0`/`1` across consecutive IDRs per
+    /// H.264 7.4.1.2.4).
+    pub idr_pic_id: u32,
     /// Input luma plane buffer.
     pub input_luma: VeBuffer,
     /// Input chroma plane buffer.
@@ -478,7 +481,7 @@ pub fn build_h264_work(spec: &VeJobSpec, out: &mut [u8]) -> Result<usize, CodecE
     let qp = u32::from(spec.qp);
     let qp_word = (qp | (qp << 8)) & MASK_AVC_QP;
     let base_param = spec.avc_param & MASK_AVC_PARAM & !VE_AVC_PARAM_NO_EPB;
-    let header_bits = idr_slice_header_put_bits(spec.qp, 0)?;
+    let header_bits = idr_slice_header_put_bits(spec.qp, spec.idr_pic_id)?;
 
     let mut writes = [(0u32, 0u32); H264_WORK_WRITE_COUNT];
     let mut wi = 0usize;
@@ -996,6 +999,28 @@ pub fn encode_live_idr_into(
     sets: &mut ParameterSets,
     annexb: &mut Vec<u8>,
 ) -> Result<(u32, u32, u32), CodecError> {
+    encode_live_idr_into_with_id(
+        session, y, uv, width, height, y_stride, uv_stride, qp, 0, timeout_ms, sets, annexb,
+    )
+}
+
+/// Same as [`encode_live_idr_into`], with an explicit `idr_pic_id` (callers should toggle `0`/`1`
+/// across consecutive IDRs per H.264 7.4.1.2.4).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_live_idr_into_with_id(
+    session: &mut crate::LiveSession,
+    y: &[u8],
+    uv: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_stride: usize,
+    qp: u8,
+    idr_pic_id: u32,
+    timeout_ms: u32,
+    sets: &mut ParameterSets,
+    annexb: &mut Vec<u8>,
+) -> Result<(u32, u32, u32), CodecError> {
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let stride_px = mb_w * 16;
@@ -1078,6 +1103,7 @@ pub fn encode_live_idr_into(
         avc_motion_est: VE_MOTION_EST_DEFAULT,
         basic_bits: 0,
         vle_offset_bits: 0,
+        idr_pic_id,
         input_luma: VeBuffer {
             buffer: 0,
             offset: 0,
@@ -1148,6 +1174,7 @@ pub struct A733VeH264Encoder {
     fallback_sw: bool,
     sw_h264: Option<StyxH264>,
     sets: ParameterSets,
+    next_idr_pic_id: u32,
     work: Vec<u8>,
     read_back: [u8; 16],
     last_status: Option<(u32, u32, u32)>,
@@ -1199,6 +1226,7 @@ impl A733VeH264Encoder {
             fallback_sw,
             sw_h264: None,
             sets: ParameterSets::new(),
+            next_idr_pic_id: 0,
             work: vec![0u8; 2048],
             read_back: [0u8; 16],
             last_status: None,
@@ -1280,6 +1308,7 @@ impl A733VeH264Encoder {
             avc_motion_est: VE_MOTION_EST_DEFAULT,
             basic_bits: 0,
             vle_offset_bits: 0,
+            idr_pic_id: self.next_idr_pic_id & 1,
             input_luma: VeBuffer {
                 buffer: input_buf,
                 offset: luma_offset,
@@ -1343,6 +1372,7 @@ impl A733VeH264Encoder {
             data[..header_len].copy_from_slice(header);
         }
         self.last_status = Some((irq, st, vle_bits));
+        self.next_idr_pic_id ^= 1;
         self.last_fallback = None;
         self.hw_frames += 1;
         Ok(total)
@@ -1462,6 +1492,7 @@ mod tests {
             avc_motion_est: 0xffff_ffff,
             basic_bits: 0,
             vle_offset_bits: 0,
+            idr_pic_id: 0,
             input_luma: VeBuffer {
                 buffer: 0,
                 offset: 0,
@@ -1908,5 +1939,128 @@ mod tests {
         )
         .expect("strict encoder");
         assert!(enc_strict.encode(&in_lease, &mut out_lease).is_err());
+    }
+
+    #[test]
+    fn consecutive_idrs_toggle_idr_pic_id_zero_and_one() {
+        use std::sync::{Arc, Mutex};
+        use styx_frame::{BufferSize, FramePool};
+
+        fn replay_idr_pic_id(work: &[u8]) -> u32 {
+            let parsed = Work::parse(work).expect("valid work");
+            let (_, wbytes) = parsed
+                .items()
+                .find(|(tag, _)| *tag == TAG_WRITES)
+                .expect("writes");
+            let mut param = 0u32;
+            let mut basic = 0u32;
+            let mut out = Vec::new();
+            let mut acc = 0u8;
+            let mut fill = 0u32;
+            let mut zeros = 0usize;
+            for c in wbytes.chunks_exact(8) {
+                let reg = u32::from_le_bytes(c[0..4].try_into().unwrap());
+                let val = u32::from_le_bytes(c[4..8].try_into().unwrap());
+                match reg {
+                    VE_AVC_PARAM => param = val,
+                    VE_AVC_BASIC_BITS => basic = val,
+                    VE_AVC_TRIGGER if (val & 0xf) == 1 => {
+                        let no_epb = (param & VE_AVC_PARAM_NO_EPB) != 0;
+                        let nbits = (val >> 8) & 0x1f;
+                        for shift in (0..nbits).rev() {
+                            let bit = ((basic >> shift) & 1) as u8;
+                            acc = (acc << 1) | bit;
+                            fill += 1;
+                            if fill == 8 {
+                                if !no_epb && zeros >= 2 && acc <= 3 {
+                                    out.push(3);
+                                    zeros = 0;
+                                }
+                                out.push(acc);
+                                zeros = if acc == 0 { zeros + 1 } else { 0 };
+                                acc = 0;
+                                fill = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if fill > 0 {
+                out.push(acc << (8 - fill));
+            }
+            parse_idr_slice_header(&out)
+                .expect("parse IDR slice header")
+                .idr_pic_id
+        }
+
+        struct RecordingSession {
+            seen: Arc<Mutex<Vec<u32>>>,
+            vle_bits: u32,
+        }
+
+        impl Session for RecordingSession {
+            fn run(&mut self, _work: &[u8]) -> Result<u32, CodecError> {
+                Err(CodecError::Rejected("expected run_reading".into()))
+            }
+
+            fn run_reading(&mut self, work: &[u8], read_back: &mut [u8]) -> Result<u32, CodecError> {
+                self.seen.lock().unwrap().push(replay_idr_pic_id(work));
+                read_back[0..4].copy_from_slice(&1u32.to_le_bytes());
+                read_back[4..8].copy_from_slice(&1u32.to_le_bytes());
+                read_back[8..12].copy_from_slice(&self.vle_bits.to_le_bytes());
+                Ok(12)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let (w, h) = (64u32, 48u32);
+        let scratch = scratch_layout(w, h).expect("scratch");
+        let in_luma = (w * h) as usize;
+        let chroma_off = align_ve(in_luma);
+        let in_chroma = (w * h / 2) as usize;
+        let out_room = 16 * 1024usize;
+        let pool: FramePool<()> =
+            FramePool::host(2, BufferSize::new((chroma_off + in_chroma).max(out_room), 0))
+                .expect("pool");
+        let fmt = MediaFormat::with_defaults(
+            FourCc::NV12,
+            styx_format::Resolution::new(w, h).expect("res"),
+        );
+        let in_layouts = Layouts::new(&[
+            PlaneLayout::new(0, w as usize, in_luma),
+            PlaneLayout::new(chroma_off, w as usize, in_chroma),
+        ])
+        .expect("in layouts");
+        let out_layouts = Layouts::new(&[PlaneLayout::new(0, out_room, out_room)]).expect("out");
+        let in_lease = pool
+            .acquire_at(0, FrameEntry::new(1, 0, fmt, in_layouts))
+            .expect("in lease");
+        let fake_idr: [u8; 15] = [
+            0, 0, 0, 1, IDR_NAL_HEADER, 0x88, 0x84, 0x21, 0xa0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        ];
+        let mut enc = A733VeH264Encoder::new(
+            move || {
+                Ok(Box::new(RecordingSession {
+                    seen: seen_clone.clone(),
+                    vle_bits: 120,
+                }))
+            },
+            Some((2, scratch.total_bytes)),
+            28,
+            500,
+            false,
+        )
+        .expect("encoder");
+        for i in 0..3u64 {
+            let mut out_lease = pool
+                .acquire_at(1, FrameEntry::new(2 + i, 0, fmt, out_layouts))
+                .expect("out lease");
+            out_lease.write().expect("write").plane(0).expect("p0").data[..fake_idr.len()]
+                .copy_from_slice(&fake_idr);
+            enc.encode(&in_lease, &mut out_lease).expect("hw encode");
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 0]);
     }
 }

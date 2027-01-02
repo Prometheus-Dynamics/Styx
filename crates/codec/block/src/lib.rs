@@ -40,7 +40,7 @@ pub use a733_ve::A733VeH264Encoder;
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};
 pub use encode::{
     CodecBlockInfo, EncoderChoice, HwBlockKind, classify_block, discover_blocks, discover_socket,
-    probe_device, select_decoder, select_encoder,
+    probe_device, select_decoder, select_decoder_for, select_encoder,
 };
 pub use link::backoff_ns;
 pub use live::LiveSession;

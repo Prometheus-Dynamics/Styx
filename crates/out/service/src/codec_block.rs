@@ -231,6 +231,8 @@ pub struct CodecEncoder {
     hw_jpeg_probed: bool,
     rkvenc: Option<RkvencState>,
     a733_session: Option<styx_block::LiveSession>,
+    a733_sets: styx_h264::ParameterSets,
+    a733_idr_pic_id: u32,
     v4l2_jpeg: Option<V4l2JpegEncoder>,
     sw_h264: Option<StyxH264>,
     sw_jpeg: Option<JpegEncoder>,
@@ -272,6 +274,8 @@ impl CodecEncoder {
             hw_jpeg_probed: false,
             rkvenc: None,
             a733_session: None,
+            a733_sets: styx_h264::ParameterSets::new(),
+            a733_idr_pic_id: 0,
             v4l2_jpeg: None,
             sw_h264: None,
             sw_jpeg: None,
@@ -393,12 +397,22 @@ impl CodecEncoder {
                         }
                     }
                     if let Some(sess) = self.a733_session.as_mut() {
-                        match a733_ve::encode_live_idr(
-                            sess, y.data, uv.data, w, h, y.stride, uv.stride, qp, 500,
+                        match a733_ve::encode_live_idr_into_with_id(
+                            sess,
+                            y.data,
+                            uv.data,
+                            w,
+                            h,
+                            y.stride,
+                            uv.stride,
+                            qp,
+                            self.a733_idr_pic_id & 1,
+                            500,
+                            &mut self.a733_sets,
+                            out,
                         ) {
-                            Ok(hw) => {
-                                out.clear();
-                                out.extend_from_slice(&hw.annexb);
+                            Ok(_status) => {
+                                self.a733_idr_pic_id ^= 1;
                                 self.last_fallback = None;
                                 self.hw_frames += 1;
                                 return Ok(true);
